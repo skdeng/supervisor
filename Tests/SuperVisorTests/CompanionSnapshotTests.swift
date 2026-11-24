@@ -259,6 +259,7 @@ private struct Curve25519Keys {
     }
 }
 
+@MainActor
 @Suite struct CompanionSettingsRowTests {
     @Test func theRowSaysWhereThePairingStands() {
         #expect(ProVisorSettingsView.companionSummary(.needsRelay) == "Not set up")

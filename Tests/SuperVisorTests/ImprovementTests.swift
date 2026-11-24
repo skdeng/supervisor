@@ -211,6 +211,7 @@ struct ImprovementTests {
             == opening + "It needs a session in the Claude app, which is not on this Mac.")
     }
 
+    @MainActor
     @Test("Settings says where such a session opens, and when the chosen folder is not the source")
     func settingsText() {
         #expect(ProVisorSettingsView.sourceFolderText(path: "", holdsSource: false).hasSuffix("Choose SuperVisor's source folder to have it open there."))
