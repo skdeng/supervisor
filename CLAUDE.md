@@ -93,6 +93,32 @@ them.
   newer than the installed Xcode its `.tbd` stubs fail to link under Xcode's clang with
   `unknown architecture`. `swift build` is unaffected, so the package compiles while the bundle
   build fails at the adapter step.
+- **`Packages/CompanionLink`** is a local Swift package the Mac app links statically
+  (`otool -L` on the binary lists no library for it), holding what the Mac and its iPhone
+  companion both speak. Its tests are `Tests/CompanionLinkTests` in the root manifest, because
+  `swift test` at the root does not run a path dependency's own tests. The package has three
+  products: `CompanionLink` (the Mac and the phone), `CompanionPhone` (the phone's side of the
+  link apart from its screens, kept here so the Mac's `swift test` covers it; the Mac app does
+  not link it), and `CompanionLinkTesting` (`InMemoryRelay`, the relay held in memory, and
+  `GatedTransport`, which holds a request in flight; no app links it). **Three things about
+  tests written against them:** `#expect` cannot wrap a call that mutates its receiver, nor an
+  `await` whose arguments hold a closure (the second fails with "failed to produce diagnostic
+  for expression"), so bind the result first. `InMemoryRelay` checks each request's time
+  against its own clock, as the relay does, so a test hands the relay and the code under test
+  one clock; a client left on its default clock is refused as `clock_skew`. And a test clock
+  moved more than five minutes in one step leaves any request signed just before it outside
+  that window, which reads as the pairing being withdrawn; move it in steps of a minute.
+- **`ios/`** is the iPhone companion. Its Xcode project is generated and not checked in:
+  `xcodegen generate --spec ios/project.yml`, then
+  `xcodebuild -project ios/SuperVisorCompanion.xcodeproj -scheme Companion -destination 'platform=iOS Simulator,name=<device>' test`.
+  A build for `generic/platform=iOS` is the only one that compiles the Secure Enclave code in
+  `ios/App/EnclaveKeys.swift`; the simulator build takes ordinary keys in its place and has no
+  camera, so its pairing screen takes the code's text pasted.
+- **`relay/`** is the companion's relay, a TypeScript service for Cloud Run with Firestore
+  (`cd relay && npm install && npm test`). `relay/README.md` is its contract, and the
+  package's `RelayClient` and `InMemoryRelay` follow that file. Its tests run against a store
+  held in memory and a stand-in for Apple's push service; `src/firestoreStore.ts` is exercised
+  by nothing but the compiler.
 - **`open -n build/SuperVisor.app --args --self-check <name> --report <file>`** runs one check of
   operating-system behaviour no test can reach, writes one JSON object to the report file, and
   exits (`App/SelfCheck.swift`; `SuperVisorMain.main()` dispatches it before the menu-bar app
@@ -1013,6 +1039,78 @@ sink. Preserve these guards when touching the relevant code:
   is the center's own: **while ProVisor is disabled a sign-in that asks for an emailed code
   gets none**.
 
+- **A paired iPhone can read ProVisor's proposals and decide them, and what it decides is
+  held to everything a tap in the review window is** (`Packages/CompanionLink`,
+  `Services/Companion/`, `CompanionIntake`, `ProVisorCompanion`). The two devices talk through
+  a relay on the public internet, and through Apple's push service, and **neither is trusted
+  with anything**.
+  - **The relay carries sealed frames.** A frame is HPKE in authenticated mode
+    (`CompanionSeal`): sealed to the recipient's X25519 key and authenticated by the sender's,
+    with the pairing, the direction, and what the relay files it under (a snapshot's revision,
+    a decision's id) bound in. The relay can store, withhold, repeat, or reorder frames; it
+    can read none and write none. It checks only that each request is signed by one of a
+    pairing's two Ed25519 keys (`RelayRequestSignature`), and it holds the admin token that
+    lets a pairing be created and the Apple push key. `RelayClient` reaches it over `https`
+    only, on a session that keeps nothing and follows no redirect, reads no more of an answer
+    than the route returns, and passes on no word of the relay's but its fixed error words.
+  - **A phone decision counts only for the bytes the phone showed.** The Mac publishes each
+    proposal as its canonical encoding (`Proposal.wire`: every stored field, dates exact to
+    the bit), and the phone renders from those bytes and names them in a decision by digest.
+    `PhoneDecisionIntake` reads the folder again, re-encodes the proposal on file, and acts
+    only when the digests match, the choice is one a screen showing that proposal offers
+    (`Decision.Choice.isOffered`), and the decision is no more than twelve hours old. Then the
+    on-file copy goes to `ProVisorCenter.approve`, `instruct`, `dismiss(displayed:)`, or
+    `clear(displayed:)` as the copy that was displayed. **A stored field of `Proposal` left
+    out of `Proposal.wire` would let two proposals the Mac tells apart share a digest**;
+    `CompanionProposalTests` walks `Proposal`, `ProposalOption`, and `StandingOffer` with
+    `Mirror` and fails when a field has no variant that changes the digest.
+  - **The write is a compare-and-set against the file** (`ProposalStore.record(expecting:)`),
+    for the review window as well as the phone: the bytes read are parsed as a listing parses
+    them, and unless they are the proposal the decision was made on nothing is written and
+    nothing runs. `proposals` in memory can trail the folder by a reload, the agent can
+    rewrite a file at any time, and a decision that reached the Mac hours late would otherwise
+    land on whatever the file had become. `dismiss(_:)`, which the review window's own buttons
+    call, checks only that no run is under way; the phone never reaches it.
+  - **A decision is acted on once.** Its id goes into `PhoneDecisionLedger`, and the ledger
+    onto disk (`ProVisor/phone-decisions.json`, outside the workspace), before anything is
+    done about it; a decision whose id could not be kept runs nothing. Ids are told apart by
+    the signed id alone, since an ECDSA signature has a second valid form. An entry is kept
+    for a day, twice as long as a decision stays acceptable, and none younger is dropped to
+    make room.
+  - **An approval is signed by a key that needs the person's face.** The phone holds two
+    P-256 keys in its Secure Enclave: one usable only with Face ID against the faces enrolled
+    when it was made, once per signature, which signs approvals, typed instructions, and an
+    accepted standing rule; and one with no such condition, which signs dismissals. The Mac
+    picks the key by the choice it is about to act on and refuses one key in both roles. **The
+    signature proves a person was present, not what the screen showed**: a phone app that had
+    been tampered with could show one option and sign another, as a Mac that had been could.
+  - **Pairing is completed by the Mac's owner and nobody else** (`CompanionCenter`,
+    `PhonePairingFlow`). The Mac shows a code holding the relay's address, its public keys,
+    and a secret good once for five minutes. The phone's hello opens only under that secret;
+    the Mac answers with a welcome sealed to the phone whose hello it took, holding a random
+    value drawn only then; both screens show four digits made from every key and that value;
+    the owner confirms on the Mac. So a phone that never saw the code cannot be paired, one
+    that was beaten to the code shows no digits to compare, and nobody can choose keys to make
+    their digits match another phone's. The pairing reaches the Keychain only on confirmation.
+    Each pairing has its own keys, discarded with it.
+  - **The Live Activity carries two counts and no text.** Apple can read a push and the Lock
+    Screen shows the activity, so its state is `ideas`, `signIns`, and `macAsleep`
+    (`ios/Shared/WaitingAttributes.swift`), every word on screen comes from the app's bundle,
+    and the relay's alerts name localized strings. **Whoever holds the relay's push key could
+    send the app an alert with words of their own**; what no push can do is change what the
+    app or the activity renders, read anything, or decide anything.
+  - **On the phone, what is kept is kept sealed and readable only while unlocked.** The last
+    snapshot is stored as the frame it arrived in, which opens only with a key in the
+    Keychain, so a backup of the file shows nothing. iOS can start the app in the background
+    on a locked phone, when none of it can be read: `PhoneSession` then stays `locked`,
+    offering and writing nothing, where taking itself for unpaired would offer pairing over a
+    pairing that is there.
+  - **A relay that turns the Mac away is not asked again on a timer.** It answers 401
+    `clock_skew` for a clock more than five minutes off and 401 `unauthorized` for a pairing
+    it does not hold, the second the same whether the phone unpaired or the relay lost it.
+    Either way the keys are kept, Settings says which, and the next change to publish asks
+    again.
+
 ## Module Roster
 
 Each lives self-contained in `Modules/<Name>/` (model + system observers + SwiftUI views).
@@ -1622,6 +1720,40 @@ names below are the code paths.
     this window replaced for such sites (`SiteFormModel`'s signing-in-again path) remains in
     the code with nothing routing to it.
 
+  - **A paired iPhone** shows the same proposals and takes the same decisions, in addition to
+    everything above and never in place of it (Untrusted Input says what bounds it).
+    `ProVisorCompanion`, started and stopped with the module, publishes a sealed snapshot
+    whenever what the phone would show changes (`CompanionSnapshotBuilder`: the rows the sheet
+    would show, open ones first, with what the Mac is doing with each, the sign-ins the notch
+    may name, and what became of each decision the phone sent). **`objectWillChange` of the
+    center is the trigger, and it fires for changes the phone is never shown**, so a snapshot
+    is built 400 ms later and sent only when its fingerprint differs from the one the relay
+    holds. Continue in Claude, signing in to a site, and a proposal about ProVisor itself stay
+    on the Mac: the phone lists them and can only dismiss.
+    - **The Mac asks the relay for decisions; nothing reaches it unasked.** One task wakes
+      every minute while the relay holds a snapshot with something to decide, every three
+      seconds for two minutes after the phone fetches (ten minutes at most, since when the
+      phone fetched is the relay's word), and not at all otherwise
+      (`CompanionPollSchedule`). An unanswered request doubles the wait up to fifteen minutes.
+      So an approval tapped on the phone starts its run within about a minute, and one made
+      while the Mac sleeps runs when it wakes, if that is within twelve hours.
+    - **The island starts only while the person is away, and only for something new**
+      (`CompanionIsland`). Away is a locked screen, sleeping displays, or three minutes with
+      no input (`DeskPresence`). A start goes out when the person is away and a proposal waits
+      that the phone has not been told of; each is told once, so leaving again with the same
+      ideas waiting starts nothing. It is updated when the counts change, and ended on return
+      or when nothing waits. Starts are at least fifteen minutes apart, because a phone takes
+      only a few remote starts in a short time. The ids told are kept in `UserDefaults`
+      (`companion.toldProposals`) and are never cut down to what is waiting now, which reads
+      as nothing while ProVisor is off or before its folder is read. **A Mac with its lid
+      closed can send nothing**: the relay marks the island "Mac asleep" once the Mac has been
+      silent five minutes, and iOS ends an activity itself after eight hours.
+    - **Settings › ProVisor has an iPhone row** that opens the pairing window
+      (`CompanionPairingWindow`): the relay's address and admin token, the code, the digits
+      with **They Match** (no button is the default, so Return confirms nothing), and
+      **Unpair**. Closing the window withdraws a pairing that is not confirmed and never one
+      that is. The row says so when the relay turns this Mac away.
+
 **`Modules/SystemHUD/`** (volume / brightness / keyboard-backlight HUD — `VolumeController`,
 `BrightnessController`, `KeyboardBacklightController`, `MediaKeyMonitor`) is present but **NOT wired
 into `ModuleRegistry`** — dead/unreferenced code kept for possible future use; nothing activates it
@@ -1836,6 +1968,38 @@ at runtime.
   schema, busy) reads as no visits, so an unfamiliar browser layout fails into the cautioned,
   unrecorded sign-in window. The `history` self-check confirms both layouts.
 
+- **`Packages/CompanionLink`** — what the Mac and the iPhone companion say to each other
+  (rules under Untrusted Input): `WireProposal` and `SnapshotItem` (a proposal's canonical
+  bytes and their digest), `Snapshot`, `Decision` and its signing, `CompanionSeal` and the
+  frame types built on it, `PairingOffer`, `PairingHello`, `PairingWelcome`, and
+  `PairingCode`, `RelayRequestSignature`, `RelayClient` with its `URLSessionRelayTransport`,
+  `TypedText` (the one cleaner of a typed instruction, so the phone shows exactly the words
+  the Mac will hand a run), and `CompanionLimits`. **`WireDate` carries a date as its bit
+  pattern**, because a decimal rendering of a `Double` can come back a bit away and two
+  proposals differing in that bit are different proposals to `==`. `Canonical` is the one
+  encoding anything digested or signed is written in; a receiver hashes or verifies the bytes
+  it was sent and never re-encodes to compare. `Packages/CompanionLink/Vectors/` holds one
+  signed relay request, which the package's tests and the relay's tests both check against.
+- **`Services/Companion/`** — the Mac's end of the pairing. `CompanionVault` keeps two
+  Keychain items through `KeychainSecretStore` (service `com.supervisor.SuperVisor.companion`):
+  the relay's address with its admin token, and the pairing with this Mac's private keys for
+  it; an item that is oversized or not one this app could have written reads as absent.
+  `CompanionCenter` is the pairing's state machine and a singleton for the reason
+  `ProVisorCenter` is one. **Every step that waits on the relay checks afterwards that its
+  attempt is still the one under way**: the window can be closed, or the code cancelled,
+  while a request is in flight, and from the owner's confirmation until the relay has
+  answered it a pairing can no longer be cancelled.
+- **`Services/Presence/DeskPresence.swift`** — whether the person is away from the Mac, from
+  the lock, the displays, and input. Lock and display changes arrive as events. **Idleness has
+  no event to end it**, so it is sampled: once, timed for the moment three minutes would be
+  reached, while the person is present, and every fifteen seconds while idleness alone makes
+  them away, two samples in a row with input counting as back. The one timer runs only while
+  `watching` is set, which its owner sets only while leaving or returning would change
+  something; when it is cleared idleness is forgotten, since it can no longer be known.
+- **`Services/Logging/LogSpacing.swift`** — which of many like log lines reach the log file:
+  the first of each kind, then one per half minute, with the rest at debug level. The bridge
+  server uses it for refusals and the phone-decision intake for frames that get no answer;
+  both can be made to log on demand by whoever is on the other end.
 ## Theme & Settings
 
 - **`Theme/LiquidGlass.swift`** (`NotchTheme`) — design tokens + Liquid Glass material wrappers.
@@ -1946,6 +2110,19 @@ changes. To see how often a prompt's wording
 produces a file over a limit, give the CLI the run's prompt with `--tools ""`, say what to
 assume the reading found, ask for the file's JSON alone, and check each answer against the
 limits.
+
+**The paired iPhone's log lines** are in `provisor`: `phone decision <choice>: <outcome>` for
+each decision taken in (`taken`, `changed`, `unavailable`, `notSaved`, `late`), `phone decision
+rejected: <reason>` for a frame the paired phone did not seal and sign, `phone decision
+repeated` for an id already in the ledger, `companion island <command>: <delivered>` where
+`delivered` is `activity`, `alert`, or `none` (`none` on a `start` means the relay holds no
+push token for the phone, which is so until the phone app has been opened after pairing),
+`companion snapshot not published: <reason>`, `companion relay refuses the pairing`, and
+`companion relay finds this Mac's clock off`. **A decision tapped on the phone that never
+shows here** was not fetched: the Mac asks only while the relay holds a snapshot with
+something to decide, and not at all while the relay turns it away. A phone that shows a
+proposal as changed when the Mac did not change it has a view older than the file: the
+phone's list says when the Mac was last heard from.
 
 **A fresh screenshot with no `com.apple.metadata:` attributes is a Spotlight symptom, not a
 capture bug.** `screencapture` applies `kMDItemIsScreenCapture` through the metadata framework,
