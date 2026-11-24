@@ -1,0 +1,11 @@
+{
+  "publicKey": "FfTFrnISOEpviTggyGFL+A88i6ApbEtIkrp5EyMEuUw=",
+  "method": "PUT",
+  "path": "/v1/pairings/Zm9vYmFyYmF6cXV4MTIzNA/snapshot?revision=1763900000000",
+  "body": "eyJmcmFtZSI6IkFBRUMiLCJpc2xhbmQiOnsiaWRlYXMiOjIsInNpZ25JbnMiOjF9fQ==",
+  "time": 1763900000,
+  "nonce": "c3VwZXJ2aXNvci1ub25jZQ",
+  "role": "mac",
+  "canonical": "SVR1\nPUT\n/v1/pairings/Zm9vYmFyYmF6cXV4MTIzNA/snapshot?revision=1763900000000\n38b15ab1fb0c3140c47386716faa4f7f15646d585ecc4ba02926fc2522b74653\n1763900000\nc3VwZXJ2aXNvci1ub25jZQ\nmac",
+  "signature": "ml68olowlJ+wGoR4s0Quovj5rsE42k7UaTadOlN8bNz5utcMd25LMPQn//9/6uUm28/vgDtXuVvijjOIHmRyDQ=="
+}

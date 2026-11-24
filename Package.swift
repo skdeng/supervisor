@@ -10,13 +10,18 @@ let package = Package(
         // Pinned to the minor because make-app.sh hardcodes the artifact slice path and the
         // framework's Versions/B layout; a Sparkle minor bump is a deliberate act that
         // revisits both.
-        .package(url: "https://github.com/sparkle-project/Sparkle", .upToNextMinor(from: "2.9.6"))
+        .package(url: "https://github.com/sparkle-project/Sparkle", .upToNextMinor(from: "2.9.6")),
+        // What the Mac and the iPhone companion both speak: wire types, sealing, pairing. It is
+        // a package of its own so the iOS project can depend on it without this manifest's
+        // macOS-only target and flags.
+        .package(path: "Packages/CompanionLink")
     ],
     targets: [
         .executableTarget(
             name: "SuperVisor",
             dependencies: [
-                .product(name: "Sparkle", package: "Sparkle")
+                .product(name: "Sparkle", package: "Sparkle"),
+                .product(name: "CompanionLink", package: "CompanionLink")
             ],
             path: "Sources/SuperVisor",
             swiftSettings: [
@@ -37,8 +42,23 @@ let package = Package(
         ),
         .testTarget(
             name: "SuperVisorTests",
-            dependencies: ["SuperVisor"],
+            dependencies: [
+                "SuperVisor",
+                .product(name: "CompanionLinkTesting", package: "CompanionLink"),
+                .product(name: "CompanionPhone", package: "CompanionLink")
+            ],
             path: "Tests/SuperVisorTests"
+        ),
+        // `swift test` here does not run a path dependency's own tests, so the package's
+        // tests live in this manifest.
+        .testTarget(
+            name: "CompanionLinkTests",
+            dependencies: [
+                .product(name: "CompanionLink", package: "CompanionLink"),
+                .product(name: "CompanionPhone", package: "CompanionLink"),
+                .product(name: "CompanionLinkTesting", package: "CompanionLink")
+            ],
+            path: "Tests/CompanionLinkTests"
         )
     ]
 )

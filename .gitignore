@@ -12,3 +12,10 @@ DerivedData/
 *.xcuserstate
 xcuserdata/
 .swiftpm/
+
+# iPhone companion: the Xcode project is generated from ios/project.yml
+ios/*.xcodeproj
+
+# Relay
+node_modules/
+relay/dist/
