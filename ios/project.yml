@@ -1,0 +1,78 @@
+# The iPhone companion. The Xcode project is generated and not checked in:
+#
+#   xcodegen generate --spec ios/project.yml
+#
+# then open ios/SuperVisorCompanion.xcodeproj, or build with xcodebuild.
+name: SuperVisorCompanion
+options:
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: false
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    DEVELOPMENT_TEAM: PZ9DX2TZT3
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+packages:
+  CompanionLink:
+    path: ../Packages/CompanionLink
+targets:
+  Companion:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - Shared
+    dependencies:
+      - package: CompanionLink
+        product: CompanionLink
+      - package: CompanionLink
+        product: CompanionPhone
+      - target: CompanionActivity
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.supervisor.companion
+        PRODUCT_NAME: SuperVisor
+        INFOPLIST_FILE: App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/Companion.entitlements
+  CompanionActivity:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Activity
+      - Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.supervisor.companion.activity
+        INFOPLIST_FILE: Activity/Info.plist
+        SKIP_INSTALL: YES
+  CompanionTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests
+    dependencies:
+      - target: Companion
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.supervisor.companion.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/SuperVisor.app/SuperVisor
+        BUNDLE_LOADER: $(TEST_HOST)
+schemes:
+  Companion:
+    build:
+      targets:
+        Companion: all
+        CompanionTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - CompanionTests

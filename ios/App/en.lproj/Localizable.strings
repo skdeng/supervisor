@@ -1,0 +1,4 @@
+/* The alert that goes with a Live Activity started by push, and the plain alert sent in its
+   place. The relay names these keys in every alert it sends. */
+"WAITING_ALERT_TITLE" = "ProVisor";
+"WAITING_ALERT_BODY" = "New ideas are waiting.";
