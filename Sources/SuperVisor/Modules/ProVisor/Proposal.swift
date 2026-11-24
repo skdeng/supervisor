@@ -1,3 +1,4 @@
+import CompanionLink
 import Foundation
 
 /// One way to act on a proposal: a short name for its chip on the review screen, and the action
@@ -379,24 +380,7 @@ extension Proposal {
     /// Nil when nothing is left or the text runs past `limit`; it is never shortened.
     static func typedText(_ value: Any?, limit: Int) -> String? {
         guard let text = value as? String else { return nil }
-        var scalars = String.UnicodeScalarView()
-        for scalar in text.unicodeScalars {
-            let isDirectional = (0x202A...0x202E).contains(scalar.value)
-                || (0x2066...0x2069).contains(scalar.value)
-            if isDirectional { continue }
-            if scalar.properties.generalCategory == .control {
-                // A line break or a tab separates words; any other control character goes.
-                if CharacterSet.whitespacesAndNewlines.contains(scalar) {
-                    scalars.append(" ")
-                }
-                continue
-            }
-            scalars.append(scalar)
-        }
-        let cleaned = String(scalars)
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
+        let cleaned = TypedText.cleaned(text)
         guard !cleaned.isEmpty, cleaned.count <= limit else { return nil }
         return cleaned
     }
@@ -953,9 +937,17 @@ enum ProposalStore {
         return status != Proposal.Status.proposed.rawValue
     }
 
+    /// The file no longer holds the proposal a decision was made on, so nothing was written.
+    struct Changed: Error, Equatable {}
+
     /// Rewrites one proposal file with a decision or an outcome, keeping every field the agent
     /// wrote. The agent reads these back on its next pass; they are how it learns what the
     /// user wants.
+    ///
+    /// With `expecting`, the write is a compare-and-set against the file: the bytes read are
+    /// parsed the way a listing parses them, and unless they are that proposal nothing is
+    /// written and `Changed` is thrown. A decision passes the copy it was made on, because the
+    /// list held in memory can trail the folder and the agent can rewrite a file at any time.
     static func record(
         id: String,
         in directory: URL,
@@ -965,10 +957,16 @@ enum ProposalStore {
         standingDecision: String? = nil,
         automatic: Bool? = nil,
         choice: ProposalChoice? = nil,
+        expecting: Proposal? = nil,
         now: Date = Date(),
         timeZone: TimeZone = .current
     ) throws {
-        var fields = try readFields(id: id, in: directory)
+        var fields: [String: Any]
+        if let expecting {
+            fields = try readFields(id: id, in: directory, ifStill: expecting)
+        } else {
+            fields = try readFields(id: id, in: directory)
+        }
         if let status {
             stamp(status, into: &fields, now: now, timeZone: timeZone)
         }
@@ -1133,7 +1131,35 @@ enum ProposalStore {
     }
 
     private static func readFields(id: String, in directory: URL) throws -> [String: Any] {
-        let data = try Data(contentsOf: url(id: id, in: directory))
+        try fields(in: try Data(contentsOf: url(id: id, in: directory)))
+    }
+
+    /// The file's fields, when the file still parses to `expected`. The proposal is parsed
+    /// from the same bytes the fields are taken from, with the file's modification time
+    /// standing in for a missing `created` as it does in a listing.
+    private static func readFields(
+        id: String,
+        in directory: URL,
+        ifStill expected: Proposal
+    ) throws -> [String: Any] {
+        let file = try url(id: id, in: directory)
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        guard let values = try? file.resourceValues(forKeys: keys),
+              values.isRegularFile == true,
+              values.isSymbolicLink != true,
+              let data = try? Data(contentsOf: file),
+              (1...Proposal.maximumFileBytes).contains(data.count),
+              case let .success(onDisk) = Proposal.read(
+                  data,
+                  id: id,
+                  modified: values.contentModificationDate ?? .distantPast
+              ),
+              onDisk == expected
+        else { throw Changed() }
+        return try fields(in: data)
+    }
+
+    private static func fields(in data: Data) throws -> [String: Any] {
         guard data.count <= Proposal.maximumFileBytes,
               let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { throw CocoaError(.fileReadCorruptFile) }

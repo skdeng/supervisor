@@ -896,12 +896,12 @@ final class ProVisorCenter: ObservableObject, FollowUpHolding {
         )
         // This run was reviewed, so it gets the reviewed tool list whether or not a rule comes
         // of it.
-        guard enqueue(
+        if let refusal = enqueue(
             displayed,
             task: .approved(displayed.options[index]),
             choice: .option(index),
             standingDecision: decision
-        ) else { return .notSaved }
+        ) { return refusal }
 
         if decision == ProposalReview.acceptedOffer, let offer = displayed.standingOffer {
             updateStanding { rules in
@@ -929,7 +929,7 @@ final class ProVisorCenter: ObservableObject, FollowUpHolding {
             task: .instructed(instruction, reference: displayed.options[index]),
             choice: .instruction(instruction),
             standingDecision: nil
-        ) ? nil : .notSaved
+        )
     }
 
     /// Whether a proposal can be handed to a session in the Claude desktop app: the app is on
@@ -1065,16 +1065,19 @@ final class ProVisorCenter: ObservableObject, FollowUpHolding {
         )
     }
 
-    /// Records the choice in the proposal's file and queues the run, or does neither.
+    /// Records the choice in the proposal's file and queues the run, or does neither, saying
+    /// why not.
     ///
     /// The write comes first because a run whose proposal could not be marked would leave the
-    /// proposal open in the queue, to be approved and carried out a second time.
+    /// proposal open in the queue, to be approved and carried out a second time. It is a
+    /// compare-and-set against the file (`ProposalStore.record`): `proposals` can trail the
+    /// folder by a reload, and a decision counts only for the copy it was made on.
     private func enqueue(
         _ proposal: Proposal,
         task: ActTask,
         choice: ProposalChoice,
         standingDecision: String?
-    ) -> Bool {
+    ) -> DecisionRefusal? {
         // The choice is written where the agent reads it: a different option, "just this
         // once", and the user's own words are each how it learns what to propose next time.
         do {
@@ -1082,11 +1085,15 @@ final class ProVisorCenter: ObservableObject, FollowUpHolding {
                 id: proposal.id,
                 in: ProVisorHome.proposalsURL,
                 standingDecision: standingDecision,
-                choice: choice
+                choice: choice,
+                expecting: proposal
             )
+        } catch is ProposalStore.Changed {
+            reloadSoon()
+            return .changed
         } catch {
             AppLog.error(.provisor, "decision not recorded")
-            return false
+            return .notSaved
         }
         reloadSoon()
 
@@ -1095,7 +1102,7 @@ final class ProVisorCenter: ObservableObject, FollowUpHolding {
         pendingActs.append(PendingAct(proposal: proposal, task: task))
         queuedIDs.append(proposal.id)
         startNextAct()
-        return true
+        return nil
     }
 
     /// What a queued or running proposal is being carried out as, from the copy captured at
@@ -1197,6 +1204,69 @@ final class ProVisorCenter: ObservableObject, FollowUpHolding {
             record(id, cleared: true)
         case .dismissed, .withdrawn:
             break
+        }
+    }
+
+    /// Declines an open proposal for a caller that is not the review window, whose Dismiss
+    /// button exists only while the proposal can be decided. `displayed` is the proposal as
+    /// that caller showed it, and the dismissal is held to what an approval is: the copy on
+    /// file must still be that one, open, unexpired, and not being carried out. Returns why it
+    /// was not taken, or nil when it is recorded.
+    @discardableResult
+    func dismiss(displayed: Proposal) -> DecisionRefusal? {
+        if let refusal = refusal(for: displayed) { return refusal }
+        return recordDecided(displayed, status: .dismissed)
+    }
+
+    /// Clears the result of a proposal already carried out, for a caller that is not the
+    /// review window, whose Clear button exists only on a finished proposal.
+    @discardableResult
+    func clear(displayed: Proposal) -> DecisionRefusal? {
+        if let refusal = ProposalReview.clearRefusal(
+            displayed: displayed,
+            onFile: proposals.first(where: { $0.id == displayed.id }),
+            isActive: isActive
+        ) { return refusal }
+        return recordDecided(displayed, cleared: true)
+    }
+
+    /// Writes a decision into the file of `displayed`, only while the file still holds it.
+    private func recordDecided(
+        _ displayed: Proposal,
+        status: Proposal.Status? = nil,
+        cleared: Bool? = nil
+    ) -> DecisionRefusal? {
+        do {
+            try ProposalStore.record(
+                id: displayed.id,
+                in: ProVisorHome.proposalsURL,
+                status: status,
+                cleared: cleared,
+                expecting: displayed
+            )
+        } catch is ProposalStore.Changed {
+            reloadSoon()
+            return .changed
+        } catch {
+            AppLog.error(.provisor, "decision not recorded")
+            return .notSaved
+        }
+        reloadSoon()
+        return nil
+    }
+
+    /// Reads the proposals folder and returns once a read begun here is the one published.
+    ///
+    /// `reload` publishes a read only when no later read has begun, so a read overtaken by
+    /// another returns having published nothing. A few tries settle it whenever the folder is
+    /// not changing continuously; when they do not, `proposals` may still trail the folder,
+    /// and the compare-and-set in `ProposalStore.record` is what keeps a decision from
+    /// landing on a file that moved on.
+    func refreshProposals() async {
+        for _ in 0..<4 {
+            let begun = reloadSequence + 1
+            await reload()
+            if reloadSequence == begun { return }
         }
     }
 

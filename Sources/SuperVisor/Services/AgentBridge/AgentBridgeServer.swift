@@ -96,7 +96,7 @@ final class AgentBridgeServer: @unchecked Sendable {
     private var listener: UnixSocketListener?
     private var runs: [String: BridgeRun] = [:]
     private var activeConnections = 0
-    private var lastRefusalError: [Refusal: Date] = [:]
+    private var refusalLines = LogSpacing<Refusal>()
     private var measuredPeerDepth: Int?
 
     /// How many parents separated the most recent caller whose ancestry reached its run's root
@@ -374,18 +374,10 @@ final class AgentBridgeServer: @unchecked Sendable {
         )
     }
 
-    /// Records a refusal by name. One line per reason per half minute reaches the log file; the
-    /// rest go to the unified log's debug level, so a caller that keeps retrying cannot push
-    /// useful lines out of the rotating file.
+    /// Records a refusal by name, one line per reason per half minute in the log file
+    /// (`LogSpacing`).
     private func log(_ reason: Refusal) {
-        let now = Date()
-        let shouldWriteToFile = lock.withLock {
-            if let last = lastRefusalError[reason], now.timeIntervalSince(last) < 30 {
-                return false
-            }
-            lastRefusalError[reason] = now
-            return true
-        }
+        let shouldWriteToFile = lock.withLock { refusalLines.admits(reason) }
         let message = "agent bridge refused: \(reason.rawValue)"
         if shouldWriteToFile {
             AppLog.error(.agentDispatch, message)

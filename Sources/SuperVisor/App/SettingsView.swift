@@ -120,7 +120,8 @@ struct SettingsView: View {
                 settings: settings,
                 center: ProVisorCenter.shared,
                 sites: SiteAccessCenter.shared,
-                messages: DirectMessageCenter.shared
+                messages: DirectMessageCenter.shared,
+                companion: CompanionCenter.shared
             )
         default:
             EmptyView()

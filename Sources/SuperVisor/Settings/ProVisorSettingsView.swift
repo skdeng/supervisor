@@ -14,6 +14,7 @@ struct ProVisorSettingsView: View {
     @ObservedObject var center: ProVisorCenter
     @ObservedObject var sites: SiteAccessCenter
     @ObservedObject var messages: DirectMessageCenter
+    @ObservedObject var companion: CompanionCenter
 
     @State private var showsAccess = false
 
@@ -114,6 +115,60 @@ struct ProVisorSettingsView: View {
             .padding(.top, 8)
         } label: {
             accessLabel
+        }
+
+        companionRow
+    }
+
+    /// The paired iPhone, and the door into the window where one is paired or unpaired.
+    private var companionRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("iPhone")
+                Spacer(minLength: 8)
+                if let notice = Self.companionNotice(
+                    refusesPairing: companion.relayRefusesPairing,
+                    clockOff: companion.relayFindsClockOff
+                ) {
+                    Label(notice, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                } else {
+                    Text(Self.companionSummary(companion.stage))
+                        .foregroundStyle(.secondary)
+                }
+                Button(Self.companionButton(companion.stage)) {
+                    CompanionPairingWindow.shared.show(center: companion)
+                }
+                .buttonStyle(.plain)
+                .font(.caption.weight(.medium))
+            }
+            Text("A paired iPhone shows a count of ProVisor's ideas while you are away from this Mac, and lets you read and decide them there. What the two say to each other is sealed between them: the relay that carries it can read none of it, and the count is all that it and Apple's push service see.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    static func companionSummary(_ stage: CompanionCenter.Stage) -> String {
+        switch stage {
+        case .needsRelay: "Not set up"
+        case .unpaired: "Not paired"
+        case .offering, .confirming: "Pairing"
+        case let .paired(phoneName, _): "Paired with \(phoneName)"
+        }
+    }
+
+    /// What the row says in place of its summary while the relay turns this Mac away.
+    static func companionNotice(refusesPairing: Bool, clockOff: Bool) -> String? {
+        if clockOff { return "This Mac's clock is off" }
+        return refusesPairing ? "The relay no longer knows this pairing" : nil
+    }
+
+    static func companionButton(_ stage: CompanionCenter.Stage) -> String {
+        switch stage {
+        case .needsRelay: "Set Up…"
+        case .unpaired, .offering, .confirming: "Pair…"
+        case .paired: "Manage…"
         }
     }
 

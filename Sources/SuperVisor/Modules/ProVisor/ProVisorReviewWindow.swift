@@ -51,6 +51,19 @@ enum ProposalReview {
         return nil
     }
 
+    /// Why the result of `displayed` cannot be cleared now, or nil when it can: the copy on
+    /// file must be the one displayed, carried out, and still showing its result.
+    static func clearRefusal(
+        displayed: Proposal,
+        onFile: Proposal?,
+        isActive: Bool
+    ) -> DecisionRefusal? {
+        guard isActive, let onFile else { return .unavailable }
+        guard onFile == displayed else { return .changed }
+        guard onFile.status == .done, !onFile.isCleared else { return .unavailable }
+        return nil
+    }
+
     static func isExpired(_ proposal: Proposal, now: Date) -> Bool {
         proposal.expires.map { $0 <= now } ?? false
     }

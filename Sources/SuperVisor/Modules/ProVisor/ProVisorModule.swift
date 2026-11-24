@@ -16,6 +16,8 @@ import SwiftUI
 ///   proposals a pass added, which retires after a few seconds. The glow either raises stays
 ///   until the sheet is opened, the way it does for any other new attention.
 /// - **Compact:** nothing. An idea waiting is not a live activity.
+/// - **Paired iPhone:** the same proposals, published sealed for the phone to show and decide
+///   (`ProVisorCompanion`), in addition to everything above and never in place of it.
 ///
 /// Off until the user enables it: it reads their mail and spends their Claude quota.
 @MainActor
@@ -66,6 +68,7 @@ final class ProVisorModule: NotchModule, ObservableObject {
                 }
             }
         center.start()
+        ProVisorCompanion.shared.start()
     }
 
     func deactivate() {
@@ -83,6 +86,8 @@ final class ProVisorModule: NotchModule, ObservableObject {
         center.onProposalsAdded = nil
         center.onSignInNeeded = nil
         center.stop()
+        // After the center, so the last snapshot the phone is sent says ProVisor is off.
+        ProVisorCompanion.shared.stop()
         ProVisorReviewWindow.shared.close()
         // A disabled module leaves no glow orbiting for attention it can no longer show.
         AttentionGlowCenter.shared.clear(for: moduleID)
