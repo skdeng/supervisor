@@ -413,6 +413,19 @@ enum SignInRules {
         return !grant.signOutControlSeen || page.hasSignOutControl
     }
 
+    /// Whether a page asks to sign in to the grant's site: it asks for a sign-in
+    /// (`asksForSignIn`), or shows a field a recorded step was recorded for, on that step's page.
+    ///
+    /// This is how a start page that has filled in is judged, once `isSignedIn` has held for it
+    /// as it loaded. **The rest of `isSignedIn` describes a page as it loads**: the two controls
+    /// are recorded from a read made then, and a healthy page can put its sign-out control in a
+    /// menu, show a sign-in link, move to another path, or add a challenge as it fills in.
+    /// Judged by those, it would need the person on every visit, as the sign-in that answers
+    /// is itself confirmed on a page as it loads.
+    static func requestsSignIn(page: PageProbe, grant: SiteGrant) -> Bool {
+        asksForSignIn(page) || grant.signInSteps.contains { visibleField(for: $0, on: page) != nil }
+    }
+
     /// Whether a page shows nothing that asks for a sign-in (`asksForSignIn`) and no challenge
     /// to answer.
     static func isPastSignIn(_ page: PageProbe) -> Bool {

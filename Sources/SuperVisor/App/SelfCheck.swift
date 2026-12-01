@@ -58,6 +58,15 @@ enum SelfCheck {
             }
             application.run()
             exit(0)
+        case "site-shape":
+            let application = NSApplication.shared
+            application.setActivationPolicy(.accessory)
+            let check = SiteShapeCheck(arguments: CommandLine.arguments)
+            check.start { result in
+                finish(result, report: report)
+            }
+            application.run()
+            exit(0)
         case "direct-messages":
             let application = NSApplication.shared
             application.setActivationPolicy(.accessory)
@@ -462,6 +471,144 @@ private final class SiteReadCheck {
             browser.close()
             completion(result)
         }
+    }
+}
+
+/// How a page of a granted site fills in over 30 seconds (`SiteShape`), for a page that reads
+/// as empty:
+///
+///     --self-check site-shape --site <id> [--link <text or /path>]… [--sign-in] --report <file>
+///
+/// Each `--link` names an offered link on the page before it, by its text or by its path. It
+/// uses the feature's own sessions, so the site sees the visit, and reports no text, title,
+/// link, or address from any page. `signedOut` does not show the session has ended: this
+/// process may not see one kept only in the running app's memory. For that case `--sign-in`
+/// opens a window where the person signs in, and measures in this process on a store of its
+/// own that is never saved (`SiteShapeSignInModel`); closing the window reports `cancelled`.
+@MainActor
+private final class SiteShapeCheck {
+    private let site: String
+    private let links: [String]
+    private let signsIn: Bool
+    private var window: SiteShapeSignInWindow?
+
+    init(arguments: [String]) {
+        site = Self.values(of: "--site", in: arguments).first ?? ""
+        links = Self.values(of: "--link", in: arguments)
+        signsIn = arguments.contains("--sign-in")
+    }
+
+    private static func values(of flag: String, in arguments: [String]) -> [String] {
+        zip(arguments, arguments.dropFirst()).filter { $0.0 == flag }.map(\.1)
+    }
+
+    func start(completion: @escaping ([String: Any]) -> Void) {
+        Task { @MainActor in
+            var result: [String: Any] = ["check": "site-shape"]
+            let vault = SiteVault(store: KeychainSecretStore(service: SiteVault.service))
+            let isRecorded = SiteRegistry.load(from: ProVisorHome.sitesURL).contains { $0.id == site }
+            let grant: SiteGrant?
+            do {
+                grant = isRecorded ? try vault.grant(for: site) : nil
+            } catch {
+                result["outcome"] = "vaultUnreadable"
+                completion(result)
+                return
+            }
+            guard let grant else {
+                result["outcome"] = "notGranted"
+                completion(result)
+                return
+            }
+
+            result["signInWindow"] = signsIn
+            if signsIn {
+                signIn(to: grant, adding: result, completion: completion)
+                return
+            }
+            let browser = SiteBrowser(
+                policy: SiteNavigationPolicy(browseHosts: Set(grant.browseHosts))
+            )
+            let shape = await SiteShape.measure(grant: grant, links: links, browser: browser)
+            result.merge(Self.entries(for: SiteShapeSignInModel.Measurement(
+                report: shape,
+                rendersWhileHidden: browser.rendersWhileHidden,
+                refusedNavigations: browser.refusedNavigations,
+                blockedFrames: browser.blockedFrames,
+                blockedWindows: browser.blockedWindows
+            ))) { $1 }
+            browser.close()
+            completion(result)
+        }
+    }
+
+    private func signIn(
+        to grant: SiteGrant,
+        adding base: [String: Any],
+        completion: @escaping ([String: Any]) -> Void
+    ) {
+        // Paste and the other editing shortcuts need a main menu.
+        NSApp.mainMenu = MainMenu.make()
+        let model = SiteShapeSignInModel(siteID: site, grant: grant)
+        let window = SiteShapeSignInWindow(model: model, links: links) { measurement in
+            var result = base
+            result["signInRefusedNavigations"] = model.browser.refusedNavigations
+            result["signInBlockedWindows"] = model.browser.blockedWindows
+            if let measurement {
+                result.merge(Self.entries(for: measurement)) { $1 }
+            } else {
+                result["outcome"] = "cancelled"
+            }
+            completion(result)
+        }
+        self.window = window
+        window.show()
+    }
+
+    private static func entries(for measurement: SiteShapeSignInModel.Measurement) -> [String: Any] {
+        let shape = measurement.report
+        var result: [String: Any] = [
+            "outcome": shape.outcome.rawValue,
+            "rendersWhileHidden": measurement.rendersWhileHidden,
+            "refusedNavigations": measurement.refusedNavigations,
+            "blockedFrames": measurement.blockedFrames,
+            "blockedWindows": measurement.blockedWindows,
+        ]
+        result["failure"] = shape.failure
+        result["signedInAfter"] = shape.signedInAfter
+        result["status"] = shape.status
+        result["asksForSignIn"] = shape.asksForSignIn
+        result["hasChallenge"] = shape.hasChallenge
+        result["reads"] = shape.reads.map { read in
+            var entry: [String: Any] = [
+                "seconds": read.seconds,
+                "textLength": read.textLength,
+                "offeredLinks": read.offeredLinks,
+            ]
+            entry["status"] = read.status
+            entry["asksForSignIn"] = read.asksForSignIn
+            entry["hasChallenge"] = read.hasChallenge
+            entry["condition"] = read.condition.map(ProVisorTools.conditionLine)
+            return entry
+        }
+        result["looks"] = shape.looks.map { look -> [String: Any] in
+            [
+                "seconds": look.seconds,
+                "answered": look.answered,
+                "complete": look.complete,
+                "textLength": look.textLength,
+                "allTextLength": look.allTextLength,
+                "elements": look.elements,
+                "links": look.links,
+                "frames": look.frames,
+                "largeFrames": look.largeFrames,
+                "readableFrameTextLength": look.readableFrameTextLength,
+                "openShadowRoots": look.openShadowRoots,
+                "shadowTextLength": look.shadowTextLength,
+                "resources": look.resources,
+            ]
+        }
+        return result
     }
 }
 

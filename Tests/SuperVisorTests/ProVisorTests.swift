@@ -1418,6 +1418,8 @@ struct ProVisorCommandTests {
 
         #expect(text.contains(ProVisorCommand.connectorLagSentence))
         #expect(text.contains(ProVisorCommand.siteFieldSentence))
+        #expect(text.contains("Above its first `Site:` line, a page from `open_site` or `follow_link` can carry \"\(ProVisorTools.conditionPrefix)\""))
+        #expect(text.contains("or anywhere in a reply from `read_more`, are the page's own."))
         // The sections a pass's prompt and an app-written note send the agent to.
         #expect(raw.contains("\n### \(ProVisorCommand.unshownFileSection)\n"))
         #expect(raw.contains("\n### \(RaisedItems.noteSection)\n"))

@@ -4,14 +4,17 @@ import WebKit
 @testable import SuperVisor
 
 extension SiteBrowser.Settling {
-    /// Short polls for tests whose pages hold still; the limits are the standard ones.
+    /// Short polls for tests whose pages hold still. No page has too little text, as the pages
+    /// tests serve are short and each would be waited on until `settleLimit`.
     static let fast = SiteBrowser.Settling(
         pollInterval: .milliseconds(40),
         stablePolls: 2,
         settleLimit: .seconds(5),
         totalLimit: .seconds(30),
         actionGrace: .seconds(1.5),
-        scriptTimeout: .seconds(10)
+        scriptTimeout: .seconds(10),
+        fillInQuiet: .milliseconds(80),
+        littleText: 0
     )
 }
 

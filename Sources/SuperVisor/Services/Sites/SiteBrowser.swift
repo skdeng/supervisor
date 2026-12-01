@@ -175,6 +175,42 @@ final class SiteBrowser: NSObject {
         }
     }
 
+    /// When the open page's text length last changed, kept across `open` and `waitToFillIn` so
+    /// that the second counts the quiet the first has already seen.
+    struct TextQuiet: Equatable, Sendable {
+        private(set) var length: Int?
+        private var since: ContinuousClock.Instant?
+
+        /// Takes one look at a page that has finished loading.
+        mutating func record(length: Int, at now: ContinuousClock.Instant) {
+            guard length != self.length else { return }
+            self.length = length
+            since = now
+        }
+
+        /// Takes a look that found the page still loading: nothing is known of its text.
+        mutating func reset() {
+            length = nil
+            since = nil
+        }
+
+        /// Whether the length has held for `duration` up to `now`.
+        func hasHeld(for duration: Duration, at now: ContinuousClock.Instant) -> Bool {
+            guard let since else { return false }
+            return now - since >= duration
+        }
+    }
+
+    /// A page read once it had filled in, or once there was no more time for it to.
+    struct FilledIn: Equatable, Sendable {
+        let page: PageSnapshot
+        /// False when the page's text changed too recently, or could not be measured.
+        let isStill: Bool
+        /// Whether the page's cleaned text is shorter than `Settling.littleText`.
+        let hasLittleText: Bool
+        fileprivate let navigationStarts: Int
+    }
+
     /// How long the browser waits for a page to finish and settle.
     struct Settling: Sendable {
         /// The gap between two looks at a page that is settling.
@@ -189,6 +225,15 @@ final class SiteBrowser: NSObject {
         var actionGrace: Duration = .seconds(5)
         /// The limit on one script.
         var scriptTimeout: Duration = .seconds(10)
+        /// How long the text length must hold still before `waitToFillIn` takes a page as
+        /// filled in. Measured pages grew again up to about a second after `stablePolls` had
+        /// passed.
+        var fillInQuiet: Duration = .seconds(2)
+        /// A page with less text than this is waited on until `settleLimit` however still it
+        /// is. **Quiet alone does not show such a page has filled in**: a measured page held
+        /// one word for about three seconds before its content came. Unfinished pages measured
+        /// up to 348 characters, and the shortest finished one 694.
+        var littleText = 500
 
         static let standard = Settling()
     }
@@ -243,6 +288,10 @@ final class SiteBrowser: NSObject {
     /// The address of the page on display: set when a main-frame load commits or finishes, and
     /// kept when a load fails before committing.
     private(set) var committedURL: URL?
+    /// The HTTP status of the page on display; nil for a response that is not HTTP. It changes
+    /// when a load commits, so a load cancelled before then leaves it alone, and a page that
+    /// moves between views by script keeps the status it loaded with.
+    private(set) var mainFrameStatus: Int?
     /// Called on the main actor when the page on display changes, finishes loading, stays put
     /// after a load that failed, or changes whether all its content came over a secure
     /// connection.
@@ -276,6 +325,20 @@ final class SiteBrowser: NSObject {
     private var currentNavigation: WKNavigation?
     private var currentFinished = false
     private var loadFailures = 0
+    private var textQuiet = TextQuiet()
+    /// The main-frame load under way that has not replaced the page on display.
+    private var provisionalNavigation: WKNavigation?
+    /// The status of the latest main-frame response, until its load commits.
+    private var provisionalStatus: Int?
+    /// The load that put the page on display.
+    private var committedNavigation: WKNavigation?
+    /// Whether the page on display finished loading. Unlike `currentFinished`, it describes
+    /// that page while another load is under way and after one is cancelled.
+    private var displayedFinished = false
+    /// When the open page finished loading, which `settleLimit` counts from.
+    private var loadedAt: ContinuousClock.Instant?
+    /// When the latest `open` runs out of time.
+    private var openDeadline: ContinuousClock.Instant?
     private(set) var isClosed = false
     private var secureContentObservation: NSKeyValueObservation?
     private var closeHandlers: [UUID: @MainActor () -> Void] = [:]
@@ -596,10 +659,13 @@ final class SiteBrowser: NSObject {
             try ensureOpen()
             let marker = marker()
             let deadline = ContinuousClock.now + settling.totalLimit
+            openDeadline = deadline
+            textQuiet.reset()
             let staysInDocument = Self.isWithinCurrentDocument(url, current: webView.url)
             if !staysInDocument {
                 currentNavigation = nil
                 currentFinished = false
+                displayedFinished = false
             }
             webView.load(URLRequest(url: url))
             do {
@@ -607,6 +673,9 @@ final class SiteBrowser: NSObject {
                     try await waitForFragmentChange(to: url, since: marker, deadline: deadline)
                 }
                 try await waitForLoad(since: marker, deadline: deadline)
+                // Set here as well as in `didFinish`, since a move within the document
+                // finishes no load.
+                loadedAt = .now
                 try await settle(since: marker, deadline: deadline)
                 return try await readSnapshot()
             } catch {
@@ -614,6 +683,67 @@ final class SiteBrowser: NSObject {
                 throw error
             }
         }
+    }
+
+    /// Waits, after `open`, for the page to fill in, and reads it: its text length must hold
+    /// still for `fillInQuiet`, and its cleaned text be at least `littleText` long. A page that
+    /// does not get there is read `settleLimit` after its load finished, or when the limit on
+    /// that `open` passes, whichever is first. Both count from the `open`, so this adds nothing
+    /// to them.
+    ///
+    /// A navigation refused or a load failed during the wait throws, as it does in `open`. One
+    /// the policy allows is waited for, and its page is the one waited on from then; one still
+    /// under way at the limit on the `open` throws `timedOut`. A load that is cancelled before
+    /// it replaces the page leaves that page the one waited on.
+    func waitToFillIn() async throws -> FilledIn {
+        try ensureOpen()
+        return try await gate.perform {
+            try ensureOpen()
+            let marker = marker()
+            let deadline = openDeadline ?? ContinuousClock.now + settling.totalLimit
+            do {
+                while true {
+                    try check(marker)
+                    await lookAtText(whenLoaded: { self.isDisplayedPageLoaded })
+                    try check(marker)
+                    let now = ContinuousClock.now
+                    let isStill = textQuiet.hasHeld(for: settling.fillInQuiet, at: now)
+                    if isDisplayedPageLoaded {
+                        let isLast = now >= min(deadline, (loadedAt ?? now) + settling.settleLimit)
+                        // Cleaning never lengthens text, so a page whose raw text is too
+                        // short needs no reading to show it.
+                        let mayHaveFilledIn = isStill && (textQuiet.length ?? 0) >= settling.littleText
+                        if isLast || mayHaveFilledIn {
+                            let starts = navigationStarts
+                            let page = try await readSnapshot()
+                            try check(marker)
+                            let hasLittleText = page.text.unicodeScalars.count < settling.littleText
+                            if navigationStarts == starts, isLast || !hasLittleText {
+                                return FilledIn(
+                                    page: page,
+                                    isStill: isStill,
+                                    hasLittleText: hasLittleText,
+                                    navigationStarts: starts
+                                )
+                            }
+                        }
+                    }
+                    // Reached past the deadline only with a load under way, or one that began
+                    // during the last read.
+                    if now >= deadline { throw Failure.timedOut }
+                    try await Task.sleep(for: settling.pollInterval)
+                }
+            } catch {
+                if !isClosed { webView.stopLoading() }
+                throw error
+            }
+        }
+    }
+
+    /// Whether a navigation has begun since `read` was made, so that what the browser says now
+    /// may be about another page.
+    func hasNavigated(since read: FilledIn) -> Bool {
+        navigationStarts != read.navigationStarts
     }
 
     /// What the page that is open says.
@@ -750,6 +880,9 @@ final class SiteBrowser: NSObject {
 
     private var isCurrentLoadFinished: Bool { currentNavigation != nil && currentFinished }
 
+    /// Whether the page on display has loaded and no load is under way to replace it.
+    private var isDisplayedPageLoaded: Bool { displayedFinished && provisionalNavigation == nil }
+
     /// Whether a response is one the browser will not show: a type the web view cannot display,
     /// or one the server marks as an attachment to save.
     static func refusesResponse(canShowMIMEType: Bool, response: URLResponse) -> Bool {
@@ -807,17 +940,30 @@ final class SiteBrowser: NSObject {
         while true {
             try check(marker)
             if ContinuousClock.now >= deadline { throw Failure.timedOut }
-            let startsBefore = navigationStarts
-            var sample: (complete: Bool, length: Int)?
-            if isCurrentLoadFinished { sample = try? await readiness() }
-            if let sample, sample.complete, navigationStarts == startsBefore, isCurrentLoadFinished {
-                if tracker.record(length: sample.length) { return }
+            if let length = await lookAtText(whenLoaded: { self.isCurrentLoadFinished }) {
+                if tracker.record(length: length) { return }
             } else {
                 tracker.reset()
             }
             if ContinuousClock.now >= settleEnd { return }
             try await Task.sleep(for: settling.pollInterval)
         }
+    }
+
+    /// Takes one look at the open page's text length and records it in `textQuiet`. Nil when
+    /// the page is loading, as `isLoaded` tells it, or did not answer, or a navigation began
+    /// meanwhile.
+    @discardableResult
+    private func lookAtText(whenLoaded isLoaded: () -> Bool) async -> Int? {
+        let startsBefore = navigationStarts
+        var sample: (complete: Bool, length: Int)?
+        if isLoaded() { sample = try? await readiness() }
+        guard let sample, sample.complete, navigationStarts == startsBefore, isLoaded() else {
+            textQuiet.reset()
+            return nil
+        }
+        textQuiet.record(length: sample.length, at: .now)
+        return sample.length
     }
 
     /// The limit on one of the small scripts the settle loops poll with. A script sent while
@@ -1220,6 +1366,7 @@ extension SiteBrowser: WKNavigationDelegate {
         decidePolicyFor navigationResponse: WKNavigationResponse,
         decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void
     ) {
+        if navigationResponse.isForMainFrame { noteMainFrameResponse(navigationResponse.response) }
         guard !Self.refusesResponse(
             canShowMIMEType: navigationResponse.canShowMIMEType,
             response: navigationResponse.response
@@ -1249,19 +1396,38 @@ extension SiteBrowser: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         navigationStarts += 1
+        provisionalNavigation = navigation
+        provisionalStatus = nil
+        textQuiet.reset()
         currentNavigation = navigation
         currentFinished = false
         pendingServe = nil
     }
 
+    /// Keeps a main-frame response's status until its load commits (`mainFrameStatus`).
+    func noteMainFrameResponse(_ response: URLResponse) {
+        provisionalStatus = (response as? HTTPURLResponse)?.statusCode
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        provisionalNavigation = nil
+        committedNavigation = navigation
+        displayedFinished = false
+        mainFrameStatus = provisionalStatus
         committedURL = webView.url
         locationObserver?()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         pendingServe = nil
-        if navigation === currentNavigation { currentFinished = true }
+        if navigation === currentNavigation {
+            currentFinished = true
+        }
+        // The page on display can finish after another load began, which may be cancelled.
+        if navigation === committedNavigation {
+            displayedFinished = true
+            loadedAt = .now
+        }
         if let url = webView.url, url.scheme?.lowercased() == "https",
            let host = url.host(percentEncoded: false)?.lowercased() {
             visitedHosts.insert(host)
@@ -1312,6 +1478,7 @@ extension SiteBrowser: WKNavigationDelegate {
     /// A navigation the web view cancelled itself because another began is no failure.
     private func noteFailure(of navigation: WKNavigation?, _ error: any Error) {
         pendingServe = nil
+        if navigation === provisionalNavigation { provisionalNavigation = nil }
         let nsError = error as NSError
         let isCancellation = (nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled)
             || (nsError.domain == "WebKitErrorDomain" && nsError.code == 102)

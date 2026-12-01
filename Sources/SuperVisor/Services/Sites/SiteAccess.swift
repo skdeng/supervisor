@@ -253,7 +253,10 @@ final class SiteAccess {
             }
             visit.followed += 1
             do {
-                let next = try await browser.open(page.links[index - 1].url)
+                _ = try await browser.open(page.links[index - 1].url)
+                let next = try await browser.readFilledIn()
+                // A site removed or replaced meanwhile took its browser from the visit.
+                guard visit.browser === browser else { return .failure(.unavailable) }
                 visit.page = next
                 return .success(next)
             } catch {
@@ -328,8 +331,9 @@ final class SiteAccess {
 
         do {
             _ = try await browser.open(grant.startURL)
-            if try await broker.isSignedIn(grant) {
-                return .success(try await remember(browser.snapshot(), in: visit))
+            if try await broker.isSignedIn(grant),
+               let page = try await readSignedIn(grant, browser: browser, broker: broker) {
+                return .success(remember(page, in: visit))
             }
         } catch {
             return .failure(Self.failure(for: error, refused: .needsPerson))
@@ -339,20 +343,38 @@ final class SiteAccess {
             markNeedsPerson(siteID: siteID, epoch: epoch)
             return .failure(.needsPerson)
         }
-        if case let .failure(failure) = await signIn(
+        switch await signIn(
             siteID: siteID,
             grant: grant,
             browser: browser,
             broker: broker,
             finishedAtStart: finishedAtStart
         ) {
-            return .failure(failure)
+        case let .failure(failure): return .failure(failure)
+        case let .success(.restored(page)): return .success(remember(page, in: visit))
+        case .success(.signedIn): break
         }
         do {
-            return .success(try await remember(browser.snapshot(), in: visit))
+            guard let page = try await readSignedIn(grant, browser: browser, broker: broker) else {
+                markNeedsPerson(siteID: siteID, epoch: epoch)
+                return .failure(.needsPerson)
+            }
+            return .success(remember(page, in: visit))
         } catch {
             return .failure(Self.failure(for: error, refused: .needsPerson))
         }
+    }
+
+    /// Reads the start page, which showed the session signed in as it loaded, once it has
+    /// filled in. Nil when it then asks for a sign-in (`SignInRules.requestsSignIn`): a page can
+    /// do that, or move to one that does, only once it has filled in.
+    private func readSignedIn(
+        _ grant: SiteGrant,
+        browser: SiteBrowser,
+        broker: SignInBroker
+    ) async throws -> PageSnapshot? {
+        let page = try await browser.readFilledIn()
+        return SignInRules.requestsSignIn(page: try await broker.probe(), grant: grant) ? nil : page
     }
 
     private func remember(_ page: PageSnapshot, in visit: Visit) -> PageSnapshot {
@@ -360,9 +382,19 @@ final class SiteAccess {
         return page
     }
 
+    /// How a visit came to be signed in.
+    private enum SignedIn {
+        /// Another visit's sign-in had restored the session, and the start page was read once
+        /// it had filled in.
+        case restored(PageSnapshot)
+        /// This visit signed in; its start page is loaded and not yet read.
+        case signedIn
+    }
+
     /// Signs in once for the site, however many visits ask at the same time. A visit that began
     /// before another sign-in finished looks at the session again before trying for itself,
-    /// since that sign-in may have restored it.
+    /// since that sign-in may have restored it, or may have failed. That look waits for the
+    /// start page to fill in, as a page can show only then that its session has ended.
     ///
     /// The attempt is counted in the registry before the sign-in starts, so a sign-in that
     /// cannot be recorded is not made, and the outcome is written when it ends. An attempt cut
@@ -373,7 +405,7 @@ final class SiteAccess {
         browser: SiteBrowser,
         broker: SignInBroker,
         finishedAtStart: Int
-    ) async -> Result<Void, Failure> {
+    ) async -> Result<SignedIn, Failure> {
         guard mayAttempt(siteID) else { return .failure(.needsPerson) }
         let gate = signInGates[siteID] ?? SerialGate()
         signInGates[siteID] = gate
@@ -381,7 +413,10 @@ final class SiteAccess {
             if signInsFinished[siteID, default: 0] != finishedAtStart {
                 do {
                     _ = try await browser.open(grant.startURL)
-                    if try await broker.isSignedIn(grant) { return .success(()) }
+                    if try await broker.isSignedIn(grant),
+                       let page = try await readSignedIn(grant, browser: browser, broker: broker) {
+                        return .success(.restored(page))
+                    }
                 } catch {
                     return .failure(Self.failure(for: error, refused: .needsPerson))
                 }
@@ -410,7 +445,7 @@ final class SiteAccess {
             switch outcome {
             case .signedIn:
                 AppLog.notice(.sites, "sign-in for \(siteID): signed in")
-                return .success(())
+                return .success(.signedIn)
             case .interrupted:
                 AppLog.notice(.sites, "sign-in for \(siteID): interrupted")
                 return .failure(.unavailable)

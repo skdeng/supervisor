@@ -415,15 +415,33 @@ nonisolated extension ProVisorTools {
             + (count == 1 ? "only part 1." : "parts 1 to \(count).")
     }
 
-    /// What a page says, for a model to read: its site, title, and address, how to read on when
-    /// it has more parts, the links that may be followed by number, and last of all the first
-    /// part of its text. The text is written by the site, so nothing the app says follows it.
+    /// What opens the line with a page's condition. It stands above the `Site:` line, where
+    /// only the app writes, and the brief's mechanics name it.
+    static let conditionPrefix = "SuperVisor's note on this read"
+
+    /// What a page's condition is called in a reply: fixed words, and for an error its number.
+    static func conditionLine(_ condition: PageCondition) -> String {
+        switch condition {
+        case let .httpError(status): "The site answered with an error (HTTP \(status))."
+        case .asksForSignIn: "This page shows a sign-in form."
+        case .stillChanging: "This page was still changing when it was read."
+        case .littleTextWithUnreadParts:
+            "This page has little text, and has frames or components this tool doesn't read. "
+                + "They may not hold what's missing."
+        case .littleText: "This page still had little text after waiting. The cause isn't known."
+        }
+    }
+
+    /// What a page says, for a model to read: its condition when it has one, its site, title,
+    /// and address, how to read on when it has more parts, the links that may be followed by
+    /// number, and last of all the first part of its text. The text is written by the site, so nothing the app says follows it.
     static func pageReply(siteName: String, page: PageSnapshot) -> String {
         let count = page.sliceCount
-        var sections = [
-            websiteDataLine,
-            "Site: \(siteName)\nPage: \(page.title)\nAddress: \(address(of: page.url))",
-        ]
+        var sections = [websiteDataLine]
+        if let condition = page.condition {
+            sections.append("\(conditionPrefix): \(conditionLine(condition))")
+        }
+        sections.append("Site: \(siteName)\nPage: \(page.title)\nAddress: \(address(of: page.url))")
         if count > 1 {
             sections.append(
                 "This page has \(count) parts. Call read_more with a part number from 2 to "

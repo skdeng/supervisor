@@ -9,8 +9,8 @@ struct PageLink: Equatable, Sendable {
 /// What a page said when it was read: its address, title, visible text, and the links a reader
 /// may follow.
 ///
-/// Every field began as a page's own output, so it was bounded and cleaned on the way in
-/// (`make`) and arrives here ready to show a model.
+/// Every field but `condition` began as a page's own output, so it was bounded and cleaned on
+/// the way in (`make`) and arrives here ready to show a model.
 struct PageSnapshot: Equatable, Sendable {
     static let titleLimit = 200
     static let textLimit = 400_000
@@ -30,6 +30,9 @@ struct PageSnapshot: Equatable, Sendable {
     let text: String
     /// Only links the policy offers, de-duplicated by address, at most `linkLimit`.
     let links: [PageLink]
+    /// Why the page may not say what it should, as far as the app can tell
+    /// (`SiteBrowser.readFilledIn`).
+    var condition: PageCondition?
 
     /// How many slices the text divides into; at least one, so an empty page has a first slice.
     var sliceCount: Int {

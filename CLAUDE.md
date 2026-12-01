@@ -146,6 +146,20 @@ them.
     `https://example.com/` and reports counts, and whether a page in its hidden window is
     told it is visible and given animation frames (`pageVisible`, `animationFrame`; needs a
     network).
+  - `site-shape --site <id> [--link <text or /path>]… [--sign-in]` — for a granted site's
+    page that reads as empty: opens the start page, follows the offered links named, and
+    reports what each read returned (`reads`) and then what the last page held each second until 30 s after its load
+    began (`looks`: text a read takes, all text, frames, open shadow roots, and more, as
+    counts). It uses the feature's own sessions, so the site sees the visit; it never signs in
+    and never writes `sites.json`. A start page that reads as signed out is watched with no
+    link followed, and `signedInAfter` says when it first showed the session. **`signedOut`
+    does not show the session has ended**: this process may not see a session cookie held
+    only in the running app's memory. **`--sign-in` is for that case**: the person signs in
+    in a window held to the grant's browse hosts, and Measure reads in a hidden browser of the
+    same process (`Modules/ProVisor/SiteShapeSignIn.swift`). Both use a store kept in memory
+    alone, so the saved sessions are untouched, though the site sees a new sign-in and may end
+    an earlier one, and a store that starts empty may read differently from a run's. No tool
+    reaches this check.
   - `direct-messages` — makes the sync the app makes of the direct-message source, on the
     source's own session, and saves nothing (needs the person signed in, and a network).
     `outcome` is `synced`, `needsSignIn`, `nothingCaptured`, or `pageUnavailable`; the counts
@@ -709,8 +723,20 @@ sink. Preserve these guards when touching the relevant code:
   200 links, each text cut at 120). **A reply puts what the app wrote first and the page's own
   text last** (`ProVisorTools.pageReply`: the data-not-instruction line, site and title,
   address, the numbered links, then the text, which runs to the end of the message), so a page
-  cannot imitate the list of links. Addresses are shown without their query or fragment, which
-  can carry session data. A call from a run that has ended is refused before it touches a
+  cannot imitate the list of links. **A read's condition (`PageCondition`) is told in fixed
+  words above the `Site:` line**, with an HTTP status the one value carried. A page can choose
+  which condition holds, by its status or by what it shows, so nothing but the reply follows
+  from one: a sign-in form on a page reached by a link never marks the site as needing the
+  person and never asks them to sign in. The start page is different: once it has filled in,
+  one that asks for a sign-in (`SignInRules.requestsSignIn`: what `asksForSignIn` finds, or a
+  recorded step's field on that step's page) is one whose session has ended. **The recorded
+  controls, the start path, and a challenge are judged only as the page loads**, when the
+  controls were recorded: a page can change any of them as it fills in, and judged by them
+  then, a healthy site would need the person on every visit. A lapse that only a late control
+  or an unrecorded user-name page shows is therefore missed, and a late code field or sign-in
+  frame on a healthy page still reads as one. Frames and shadow roots are counted for a
+  condition, and their text is never read. Addresses are shown without their query or
+  fragment, which can carry session data. A call from a run that has ended is refused before it touches a
   site, and a run that ends mid-call has its visit closed when the call returns.
 - **A keep-signed-in grant holds a browser session and no secret.** The user signs in on the
   page themselves; the grant (`remembersPassword == false`) carries an empty user name and
@@ -1899,6 +1925,21 @@ at runtime.
   timer does. **A settle poll sent while a navigation replaces the page can go unanswered**,
   so the two poll scripts wait at most 2 s (a lost poll counts as an empty sample); at the
   full script limit one lost poll stalls a read for 10 s, which is all a hidden read has.
+  **A site visit waits for a page to fill in after `open` has settled on it**
+  (`SiteBrowser.waitToFillIn`, through `readFilledIn`): 2 s with no change of text length
+  (counting the quiet `open` saw) and at least 500 characters once cleaned as a run is given
+  them (the read's condition goes by that same count), and otherwise until 12 s after the
+  load, within the 30 s of that `open`. **A load cancelled before it commits leaves the page
+  on display to be read** (`displayedFinished`, kept apart from `currentFinished`, which
+  `open`'s timing rests on), while one still under way at the 30 s fails the read. `open` settles after three equal looks, under a
+  second, and a page can hold still for longer than that and then fill in: measured, one held
+  8 characters for about 3 s on its way to 5,483, and another was at 313 a second before it
+  was at 11,020. The numbers come from five pages of two sites, so a slower page can still be
+  read early; `site-shape` measures one. Only `SiteAccess` and `site-shape` wait this way, and
+  sign-in, enrollment, hidden reads, and the direct-message sync keep `open`'s timing. **Tests'
+  `Settling.fast` sets `littleText` to 0**, since the short pages tests serve would each wait
+  out the limit. **A simulated site reloads the page for a fragment of it**, so a move within
+  a document cannot be tested through one.
   `SiteBrowser` is a `WKWebView` in a window the person never sees (an enrollment moves the
   view into the site window for the user to watch). **The window is on screen, fully
   transparent, beneath the desktop, and passing clicks through, with WebKit's occlusion test
@@ -2095,7 +2136,9 @@ cannot verify the app), and a sign-in logs
 `<kind> failed: <name>`, where a run stopped by its own allowance reads `turn limit` or
 `spending limit` (it has still written what it reached) and any other failed result reads
 `agent error`. **`tool open_site: ok` with a page of no text and no links can be a page that
-did not render**: run the `site-read` self-check and see `keepRendering` under Shared Services.
+did not render**: run the `site-read` self-check and see `keepRendering` under Shared Services,
+then `site-shape` on the page itself. The reply's note on the read (`PageCondition`) says what the
+app could tell, and a page slower than the wait to fill in (Shared Services) reads early.
 
 **A run can say it raised an item, or wrote a proposal, that never appears.** The limits on
 a proposal are counted in characters, a model cannot count them exactly, and a file one
