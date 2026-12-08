@@ -2134,8 +2134,16 @@ helper that connected and hung up without a request, which is what a helper does
 cannot verify the app), and a sign-in logs
 `sign-in for <host>: <result>` in `sites`. A pass or an acting run that failed logs
 `<kind> failed: <name>`, where a run stopped by its own allowance reads `turn limit` or
-`spending limit` (it has still written what it reached) and any other failed result reads
-`agent error`. **`tool open_site: ok` with a page of no text and no links can be a page that
+`spending limit` (it has still written what it reached), a CLI whose own sign-in was refused
+reads `sign-in required` (Settings says to run `claude auth login`), and any other failed result
+reads `agent error`. **The CLI's sign-in is its own**, kept by `~/.local/bin/claude` and apart
+from the desktop app's: it can lapse for good while Claude Code in the desktop app works, and
+every pass then fails within seconds, costing nothing. To see what a failing pass gets, run the
+CLI in a scratch folder with `--tools ""`, `--max-turns 1`, and `--output-format stream-json
+--verbose`, started through `env -i` with only `HOME`, `USER`, `TMPDIR`, and a plain `PATH`.
+**A pass that shows as under way long after it should have ended, with a `<defunct>` child of
+the app**, is a run whose child was never reaped (see `AgentTaskService.reapOnceExited`); it
+holds the relaunch after a rebuild too, so quit and reopen the app. **`tool open_site: ok` with a page of no text and no links can be a page that
 did not render**: run the `site-read` self-check and see `keepRendering` under Shared Services,
 then `site-shape` on the page itself. The reply's note on the read (`PageCondition`) says what the
 app could tell, and a page slower than the wait to fill in (Shared Services) reads early.

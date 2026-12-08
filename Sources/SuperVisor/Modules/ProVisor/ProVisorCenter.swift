@@ -1635,6 +1635,7 @@ final class ProVisorCenter: ObservableObject, FollowUpHolding {
         case .cancelled: return "cancelled"
         case .agentError: return "agent error"
         case let .limitReached(limit): return limit.logName
+        case .signInRequired: return "sign-in required"
         case .malformedOutput: return "malformed output"
         }
     }

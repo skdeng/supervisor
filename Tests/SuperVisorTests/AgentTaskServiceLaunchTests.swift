@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import Testing
 
 @testable import SuperVisor
@@ -286,6 +287,143 @@ struct AgentTaskServiceLaunchTests {
         #expect(AgentTaskError.cancelled.caseName == "cancelled")
         #expect(AgentTaskError.agentError("secret text").caseName == "agentError")
         #expect(AgentTaskError.limitReached(.turns).caseName == "limitReached")
+        #expect(AgentTaskError.signInRequired.caseName == "signInRequired")
         #expect(AgentTaskError.malformedOutput("secret text").caseName == "malformedOutput")
+    }
+
+    // MARK: Reaping
+
+    /// A wait that finds nothing for its first `misses` calls, as a child that has exited but
+    /// is not yet waitable does, and then waits for real.
+    private static func reaper(missing misses: Int) -> AgentTaskService.ReapProcess {
+        let remaining = OSAllocatedUnfairLock(initialState: misses)
+        return { pid, blocking in
+            let miss = remaining.withLock { count -> Bool in
+                guard count > 0 else { return false }
+                count -= 1
+                return true
+            }
+            return miss ? nil : AgentTaskService.waitForExit(pid, blocking: blocking)
+        }
+    }
+
+    /// Runs `service` and waits at most `limit` for the run to end. A run that has not ended is
+    /// recorded as an issue and torn down, which reaps its child with a blocking wait, so a
+    /// run that never ends fails the test rather than hanging the suite: a cancelled run still
+    /// waits for its child to be reaped.
+    private func runBounded(
+        _ service: AgentTaskService,
+        in folder: ScratchFolder,
+        timeout: Duration,
+        limit: Duration = .seconds(15)
+    ) async -> Result<AgentTaskResult, any Error> {
+        let run = Task { @MainActor in
+            try await service.run(arguments: [], workingDirectory: folder.url, timeout: timeout)
+        }
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: limit)
+        var started = false
+        while clock.now < deadline {
+            if service.hasUnresolvedTask {
+                started = true
+            } else if started {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        if service.hasUnresolvedTask {
+            Issue.record("the run did not end within \(limit)")
+            service.forceStopForTeardown()
+        }
+        return await run.result
+    }
+
+    @Test("A child that cannot be waited on at its exit notice still ends the run")
+    func childNotWaitableAtExitNotice() async throws {
+        let folder = ScratchFolder()
+        defer { folder.remove() }
+        let service = AgentTaskService(
+            executableOverride: try makeStandIn(in: folder),
+            reapProcess: Self.reaper(missing: 3)
+        )
+
+        let result = try await runBounded(service, in: folder, timeout: .seconds(30)).get()
+        #expect(Int32(result.text) != nil)
+        #expect(!service.hasUnresolvedTask)
+    }
+
+    @Test("A run killed at its timeout ends as timed out though the child is not waitable at once")
+    func killedChildNotWaitableAtOnce() async throws {
+        let folder = ScratchFolder()
+        defer { folder.remove() }
+        let script = folder.url.appendingPathComponent("agent")
+        try """
+        #!/bin/sh
+        trap '' TERM
+        sleep 30
+        """.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let service = AgentTaskService(executableOverride: script, reapProcess: Self.reaper(missing: 3))
+
+        switch await runBounded(service, in: folder, timeout: .milliseconds(200)) {
+        case .success:
+            Issue.record("the run reported success")
+        case let .failure(error):
+            #expect((error as? AgentTaskError)?.caseName == "timedOut")
+        }
+        #expect(!service.hasUnresolvedTask)
+    }
+
+    // MARK: Sign-in
+
+    /// The lines the CLI writes when its sign-in is refused, trimmed to the fields read: its
+    /// refusal as an assistant reply marked `authentication_failed`, then an error result.
+    private func makeSignInRefusal(in folder: ScratchFolder, status: Int) throws -> URL {
+        let script = folder.url.appendingPathComponent("agent")
+        try """
+        #!/bin/sh
+        printf '%s\\n' '{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"Failed to authenticate"}]},"error":"authentication_failed"}'
+        printf '%s\\n' '{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate","terminal_reason":"api_error","total_cost_usd":0}'
+        exit \(status)
+        """.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        return script
+    }
+
+    @Test("A refused sign-in fails the run as signInRequired, whatever its exit status", arguments: [1, 0])
+    func signInRefused(status: Int) async throws {
+        let folder = ScratchFolder()
+        defer { folder.remove() }
+        let service = AgentTaskService(executableOverride: try makeSignInRefusal(in: folder, status: status))
+
+        do {
+            _ = try await service.run(arguments: [], workingDirectory: folder.url, timeout: .seconds(30))
+            Issue.record("the run reported success")
+        } catch let error as AgentTaskError {
+            #expect(error.caseName == "signInRequired")
+            #expect(error.fixedDescription.contains("claude auth login"))
+        }
+    }
+
+    @Test("An error result with no refused sign-in before it stays an agent error")
+    func errorResultWithoutRefusal() async throws {
+        let folder = ScratchFolder()
+        defer { folder.remove() }
+        let script = folder.url.appendingPathComponent("agent")
+        try """
+        #!/bin/sh
+        printf '%s\\n' '{"type":"assistant","message":{"role":"assistant","content":[]},"error":"server_error"}'
+        printf '%s\\n' '{"type":"result","subtype":"success","is_error":true,"result":"Something failed"}'
+        exit 1
+        """.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let service = AgentTaskService(executableOverride: script)
+
+        do {
+            _ = try await service.run(arguments: [], workingDirectory: folder.url, timeout: .seconds(30))
+            Issue.record("the run reported success")
+        } catch let error as AgentTaskError {
+            #expect(error.caseName == "agentError")
+        }
     }
 }

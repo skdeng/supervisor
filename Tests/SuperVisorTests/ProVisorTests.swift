@@ -2312,6 +2312,8 @@ struct ProVisorSettingsTests {
         #expect(ProVisorCenter.failureSentence(AgentTaskError.limitReached(.spending))
             == "The agent reached its spending limit before finishing.")
         #expect(ProVisorCenter.failureSentence(AgentTaskError.timedOut) == "The agent task timed out.")
+        #expect(ProVisorCenter.failureSentence(AgentTaskError.signInRequired)
+            == "Claude Code is signed out. Run “claude auth login” in Terminal to sign in again.")
         #expect(ProVisorCenter.failureSentence(CocoaError(.fileNoSuchFile)) == "The scouting pass failed.")
         #expect(ProVisorCenter.setupFailureSentence(ProVisorSetupError.charterUnreadable)
             == "CHARTER.md in ProVisor's folder is empty or too large to use.")

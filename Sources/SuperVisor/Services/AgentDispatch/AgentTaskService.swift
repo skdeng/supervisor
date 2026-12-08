@@ -46,6 +46,8 @@ enum AgentTaskError: Error, LocalizedError, Sendable {
     case cancelled
     case agentError(String)
     case limitReached(AgentRunLimit)
+    /// The CLI's own sign-in was refused, so the run never reached the model.
+    case signInRequired
     case malformedOutput(String?)
 
     var errorDescription: String? {
@@ -64,6 +66,8 @@ enum AgentTaskError: Error, LocalizedError, Sendable {
             return message.isEmpty ? "The agent reported an error." : message
         case let .limitReached(limit):
             return limit.sentence
+        case .signInRequired:
+            return "Claude Code is signed out. Run “claude auth login” in Terminal to sign in again."
         case let .malformedOutput(message):
             return Self.withDiagnostic("The agent did not return a valid result.", message)
         }
@@ -74,7 +78,8 @@ enum AgentTaskError: Error, LocalizedError, Sendable {
     /// process wrote, and this never does.
     var fixedDescription: String {
         switch self {
-        case .binaryNotFound, .unreadableSource, .timedOut, .cancelled, .limitReached:
+        case .binaryNotFound, .unreadableSource, .timedOut, .cancelled, .limitReached,
+             .signInRequired:
             errorDescription ?? "The agent task failed."
         case .launchFailed:
             "The local agent task could not be started."
@@ -95,6 +100,7 @@ enum AgentTaskError: Error, LocalizedError, Sendable {
         case .cancelled: "cancelled"
         case .agentError: "agentError"
         case .limitReached: "limitReached"
+        case .signInRequired: "signInRequired"
         case .malformedOutput: "malformedOutput"
         }
     }
@@ -115,6 +121,9 @@ private struct AgentOutputParser {
     private static let maximumLineBytes = 16 << 20
 
     private(set) var outcome: AgentOutputOutcome?
+    /// An assistant line carried the CLI's `authentication_failed` code: the CLI writes its
+    /// refused sign-in as a reply of its own, and the result that follows is an ordinary error.
+    private var sawSignInRefused = false
     private var buffer = Data()
     private var discardingOversizedLine = false
 
@@ -148,10 +157,23 @@ private struct AgentOutputParser {
     private mutating func parse(_ line: Data) {
         guard outcome == nil,
               let object = try? JSONSerialization.jsonObject(with: line),
-              let payload = object as? [String: Any],
-              payload["type"] as? String == "result",
+              let payload = object as? [String: Any]
+        else { return }
+
+        if payload["type"] as? String == "assistant",
+           payload["error"] as? String == "authentication_failed" {
+            sawSignInRefused = true
+            return
+        }
+
+        guard payload["type"] as? String == "result",
               let isError = payload["is_error"] as? Bool
         else { return }
+
+        if isError, sawSignInRefused {
+            outcome = .error(.signInRequired)
+            return
+        }
 
         guard let text = payload["result"] as? String else {
             // A run stopped by one of its own limits names the limit and carries no result text.
@@ -266,6 +288,7 @@ final class AgentTaskService {
     private var timeoutTask: Task<Void, Never>?
     private var killTask: Task<Void, Never>?
     private var drainTask: Task<Void, Never>?
+    private var exitPollTask: Task<Void, Never>?
     private var outputOutcome: AgentOutputOutcome?
     private var diagnosticTail: String?
     private var pendingStopError: AgentTaskError?
@@ -279,9 +302,14 @@ final class AgentTaskService {
     private var runStartedAt: Date?
     private let executableOverride: URL?
     private let disclaim: DisclaimResponsibility
+    private let reapProcess: ReapProcess
 
     /// Marks spawn attributes so the child answers for itself; false when it did not take.
     typealias DisclaimResponsibility = @Sendable (inout posix_spawnattr_t?) -> Bool
+
+    /// Waits on the child (`blocking` or not) and returns its raw wait status, or nil when it
+    /// has not yet been reaped.
+    typealias ReapProcess = @Sendable (_ processIdentifier: pid_t, _ blocking: Bool) -> Int32?
 
     var hasUnresolvedTask: Bool { continuation != nil }
 
@@ -289,14 +317,17 @@ final class AgentTaskService {
     /// until its result or failure is returned.
     private(set) static var liveRuns = 0
 
-    /// `executableOverride` replaces the discovered CLI, and `disclaim` the call that disclaims
-    /// responsibility, so a test can start a stand-in and make the disclaim fail.
+    /// `executableOverride` replaces the discovered CLI, `disclaim` the call that disclaims
+    /// responsibility, and `reapProcess` the wait on the child, so a test can start a stand-in,
+    /// make the disclaim fail, and have a child that has exited not be waitable yet.
     init(
         executableOverride: URL? = nil,
-        disclaim: @escaping DisclaimResponsibility = ProcessResponsibility.disclaim
+        disclaim: @escaping DisclaimResponsibility = ProcessResponsibility.disclaim,
+        reapProcess: @escaping ReapProcess = AgentTaskService.waitForExit
     ) {
         self.executableOverride = executableOverride
         self.disclaim = disclaim
+        self.reapProcess = reapProcess
     }
 
     func run(
@@ -520,7 +551,7 @@ final class AgentTaskService {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.processIdentifier == processIdentifier else { return }
-                    self.reapExitedProcess(blocking: false)
+                    self.reapOnceExited()
                 }
             }
         }
@@ -580,21 +611,43 @@ final class AgentTaskService {
                 }
                 guard !Task.isCancelled, let self else { return }
                 self.signalProcessGroup(SIGKILL)
+                self.reapOnceExited()
+            }
+        }
+    }
+
+    /// Reaps the child, and keeps trying until it can be reaped while the run is unresolved.
+    ///
+    /// One non-blocking `waitpid` at the exit notice is not enough. The notice comes once, and a
+    /// run has been seen unresolved for good beside a zombie child whose streams had closed, which
+    /// is what a notice that came before the child was waitable, or never came, leaves behind;
+    /// nothing else reaps the child, and a timeout or a cancellation only signals it. So the
+    /// notice, both streams closing, and a forced kill each start this, and it polls until the
+    /// child is reaped or the run resolves.
+    private func reapOnceExited() {
+        reapExitedProcess(blocking: false)
+        guard processExit == nil, processIdentifier != nil, continuation != nil, exitPollTask == nil
+        else { return }
+
+        exitPollTask = Task { [weak self] in
+            var interval = Duration.milliseconds(10)
+            while true {
+                do {
+                    try await Task.sleep(for: interval)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self else { return }
+                self.reapExitedProcess(blocking: false)
+                guard self.processExit == nil, self.continuation != nil else { return }
+                interval = min(interval * 2, .milliseconds(250))
             }
         }
     }
 
     private func reapExitedProcess(blocking: Bool) {
         guard processExit == nil, let processIdentifier else { return }
-
-        var status: Int32 = 0
-        let options = blocking ? 0 : WNOHANG
-        var result: pid_t
-        repeat {
-            result = Darwin.waitpid(processIdentifier, &status, options)
-        } while result < 0 && errno == EINTR
-
-        guard result == processIdentifier else { return }
+        guard let status = reapProcess(processIdentifier, blocking) else { return }
         processExit = Self.decodeExitStatus(status)
         processSource?.cancel()
         processSource = nil
@@ -622,7 +675,13 @@ final class AgentTaskService {
     }
 
     private func finishIfReady() {
-        guard let processExit, outputDidClose, diagnosticDidClose else { return }
+        guard outputDidClose, diagnosticDidClose else { return }
+        guard let processExit else {
+            // The child closes both streams as it exits; reap it in case its exit notice was spent
+            // before it could be waited on, or never arrived.
+            reapOnceExited()
+            return
+        }
 
         if let pendingStopError {
             signalProcessGroup(SIGKILL)
@@ -630,11 +689,16 @@ final class AgentTaskService {
             return
         }
 
-        // The CLI exits with a failure status after any result marked as an error, a limit
-        // included, so the limit is read from the result before the status is judged.
-        if processExit.reason == .exit, case let .error(.limitReached(limit)) = outputOutcome {
-            resolve(.failure(.limitReached(limit)))
-            return
+        // The CLI exits with a failure status after any result marked as an error, so a limit
+        // or a refused sign-in is read from the result before the status is judged.
+        if processExit.reason == .exit, case let .error(error) = outputOutcome {
+            switch error {
+            case .limitReached, .signInRequired:
+                resolve(.failure(error))
+                return
+            default:
+                break
+            }
         }
 
         guard processExit.reason == .exit, processExit.status == 0 else {
@@ -692,6 +756,8 @@ final class AgentTaskService {
         killTask = nil
         drainTask?.cancel()
         drainTask = nil
+        exitPollTask?.cancel()
+        exitPollTask = nil
         processSource?.cancel()
         processSource = nil
 
@@ -908,6 +974,17 @@ final class AgentTaskService {
             try? handle.close()
             completion(tail)
         }
+    }
+
+    /// `waitpid` on the child, retried on `EINTR`; nil when nothing was reaped.
+    nonisolated static func waitForExit(_ processIdentifier: pid_t, blocking: Bool) -> Int32? {
+        var status: Int32 = 0
+        let options = blocking ? 0 : WNOHANG
+        var result: pid_t
+        repeat {
+            result = Darwin.waitpid(processIdentifier, &status, options)
+        } while result < 0 && errno == EINTR
+        return result == processIdentifier ? status : nil
     }
 
     private nonisolated static func decodeExitStatus(_ status: Int32) -> AgentProcessExit {

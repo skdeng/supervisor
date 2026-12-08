@@ -120,17 +120,21 @@ struct AgentFleetCenterTests {
         }
     }
 
+    /// False, with an issue recorded, when `condition` never held. The bound sits far above the
+    /// milliseconds a change takes alone, since the suite runs beside every other under load; a
+    /// test stops on false, because indexing what never arrived traps and ends the whole run.
     private func waitUntil(
         _ description: String,
-        timeout: TimeInterval = 5,
+        timeout: TimeInterval = 30,
         _ condition: @MainActor () -> Bool
-    ) async {
+    ) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if condition() { return }
+            if condition() { return true }
             try? await Task.sleep(for: .milliseconds(20))
         }
         Issue.record("timed out waiting for \(description)")
+        return false
     }
 
     // MARK: - Tests
@@ -147,7 +151,7 @@ struct AgentFleetCenterTests {
 
         harness.write(status: "busy", statusUpdatedAt: Date().addingTimeInterval(-120))
         harness.start()
-        await waitUntil("the busy session to load") { !harness.center.workingSessions.isEmpty }
+        guard await waitUntil("the busy session to load", { !harness.center.workingSessions.isEmpty }) else { return }
 
         let working = harness.center.workingSessions[0]
         #expect(working.tty == nil)
@@ -157,7 +161,7 @@ struct AgentFleetCenterTests {
 
         harness.write(status: "idle", statusUpdatedAt: Date())
         harness.monitor.refreshSoon()
-        await waitUntil("the finished turn to queue") { !harness.center.queue.isEmpty }
+        guard await waitUntil("the finished turn to queue", { !harness.center.queue.isEmpty }) else { return }
         #expect(harness.center.queue[0].host == desktop)
     }
 
@@ -174,7 +178,7 @@ struct AgentFleetCenterTests {
             hostSessionID: hostSessionID
         )
         harness.start()
-        await waitUntil("the busy session to load") { !harness.center.workingSessions.isEmpty }
+        guard await waitUntil("the busy session to load", { !harness.center.workingSessions.isEmpty }) else { return }
 
         let expected = "claude://code/continue?session=\(hostSessionID)"
         let working = harness.center.workingSessions[0]
@@ -188,12 +192,12 @@ struct AgentFleetCenterTests {
             hostSessionID: hostSessionID
         )
         harness.monitor.refreshSoon()
-        await waitUntil("the finished turn to queue") { !harness.center.queue.isEmpty }
+        guard await waitUntil("the finished turn to queue", { !harness.center.queue.isEmpty }) else { return }
         #expect(harness.center.queue[0].jumpTarget?.sessionLink?.url.absoluteString == expected)
 
         // The hook's tty lands after the entry is queued; the rewrite keeps the link.
         harness.send(event: "Stop", lastAssistantMessage: "Done.")
-        await waitUntil("the tty to reach the queued entry") { harness.center.queue.first?.tty != nil }
+        guard await waitUntil("the tty to reach the queued entry", { harness.center.queue.first?.tty != nil }) else { return }
         #expect(harness.center.queue[0].jumpTarget?.sessionLink?.url.absoluteString == expected)
         #expect(harness.center.queue[0].jumpTarget?.selectsITermTab == false)
     }
@@ -209,7 +213,7 @@ struct AgentFleetCenterTests {
             entrypoint: "cli"
         )
         harness.start()
-        await waitUntil("the busy session to load") { !harness.center.workingSessions.isEmpty }
+        guard await waitUntil("the busy session to load", { !harness.center.workingSessions.isEmpty }) else { return }
 
         #expect(harness.center.workingSessions[0].sessionLink == nil)
         #expect(harness.center.workingSessions[0].jumpTarget == nil)
@@ -223,7 +227,7 @@ struct AgentFleetCenterTests {
         let startedAt = Date().addingTimeInterval(-120)
         harness.write(status: "busy", statusUpdatedAt: startedAt, name: "refactor-auth")
         harness.start()
-        await waitUntil("the busy session to load") { !harness.center.workingSessions.isEmpty }
+        guard await waitUntil("the busy session to load", { !harness.center.workingSessions.isEmpty }) else { return }
 
         let working = harness.center.workingSessions
         #expect(working.count == 1)
@@ -238,7 +242,7 @@ struct AgentFleetCenterTests {
 
         harness.write(status: "idle", statusUpdatedAt: Date())
         harness.monitor.refreshSoon()
-        await waitUntil("the session to stop working") { harness.center.workingSessions.isEmpty }
+        guard await waitUntil("the session to stop working", { harness.center.workingSessions.isEmpty }) else { return }
         #expect(harness.center.workingCount == 0)
     }
 
@@ -249,7 +253,7 @@ struct AgentFleetCenterTests {
 
         harness.write(status: "waiting", statusUpdatedAt: Date(), waitingFor: "dialog open")
         harness.start()
-        await waitUntil("the dialog wait to queue") { !harness.center.queue.isEmpty }
+        guard await waitUntil("the dialog wait to queue", { !harness.center.queue.isEmpty }) else { return }
 
         #expect(harness.center.queue[0].reason == .waiting(detail: "dialog open"))
         #expect(!AttentionGlowCenter.shared.isRaised, "an open dialog is already on screen")
@@ -257,7 +261,7 @@ struct AgentFleetCenterTests {
         // The same session then stops on an approval, which the user has not seen.
         harness.write(status: "waiting", statusUpdatedAt: Date(), waitingFor: "approve Bash")
         harness.monitor.refreshSoon()
-        await waitUntil("the approval to light the notch") { AttentionGlowCenter.shared.isRaised }
+        guard await waitUntil("the approval to light the notch", { AttentionGlowCenter.shared.isRaised }) else { return }
 
         #expect(harness.center.queue[0].reason == .waiting(detail: "approve Bash"))
     }
@@ -269,12 +273,12 @@ struct AgentFleetCenterTests {
 
         harness.write(status: "busy", statusUpdatedAt: Date().addingTimeInterval(-120))
         harness.start()
-        await waitUntil("the busy session to load") { !harness.center.sessions.isEmpty }
+        guard await waitUntil("the busy session to load", { !harness.center.sessions.isEmpty }) else { return }
         #expect(harness.center.queue.isEmpty, "a busy session needs no attention")
 
         harness.write(status: "idle", statusUpdatedAt: Date())
         harness.monitor.refreshSoon()
-        await waitUntil("the finished turn to queue") { !harness.center.queue.isEmpty }
+        guard await waitUntil("the finished turn to queue", { !harness.center.queue.isEmpty }) else { return }
 
         guard case let .finished(turnDuration, summary) = harness.center.queue[0].reason else {
             Issue.record("expected a finished reason, got \(harness.center.queue[0].reason)")
@@ -291,12 +295,12 @@ struct AgentFleetCenterTests {
 
         harness.write(status: "busy", statusUpdatedAt: Date().addingTimeInterval(-120))
         harness.start()
-        await waitUntil("the busy session to load") { !harness.center.sessions.isEmpty }
+        guard await waitUntil("the busy session to load", { !harness.center.sessions.isEmpty }) else { return }
 
         harness.send(event: "Stop", lastAssistantMessage: "Tests pass and the build is clean.")
         harness.write(status: "idle", statusUpdatedAt: Date())
         harness.monitor.refreshSoon()
-        await waitUntil("the finished turn to queue") { !harness.center.queue.isEmpty }
+        guard await waitUntil("the finished turn to queue", { !harness.center.queue.isEmpty }) else { return }
 
         let queuedAt = harness.center.queue[0].since
         guard case let .finished(_, summary) = harness.center.queue[0].reason else {
@@ -324,7 +328,7 @@ struct AgentFleetCenterTests {
 
         harness.write(status: "busy", statusUpdatedAt: Date().addingTimeInterval(-120))
         harness.start()
-        await waitUntil("the busy session to load") { !harness.center.sessions.isEmpty }
+        guard await waitUntil("the busy session to load", { !harness.center.sessions.isEmpty }) else { return }
 
         harness.send(
             event: "Stop",
@@ -332,7 +336,7 @@ struct AgentFleetCenterTests {
         )
         harness.write(status: "idle", statusUpdatedAt: Date())
         harness.monitor.refreshSoon()
-        await waitUntil("the question to queue") { !harness.center.queue.isEmpty }
+        guard await waitUntil("the question to queue", { !harness.center.queue.isEmpty }) else { return }
 
         #expect(
             harness.center.queue[0].reason == .asked(question: "Which auth approach do you want?")
@@ -347,11 +351,11 @@ struct AgentFleetCenterTests {
         // One second of work — far below the threshold a finished turn must clear.
         harness.write(status: "busy", statusUpdatedAt: Date().addingTimeInterval(-1))
         harness.start()
-        await waitUntil("the busy session to load") { !harness.center.sessions.isEmpty }
+        guard await waitUntil("the busy session to load", { !harness.center.sessions.isEmpty }) else { return }
 
         harness.write(status: "waiting", statusUpdatedAt: Date(), waitingFor: "approve Bash")
         harness.monitor.refreshSoon()
-        await waitUntil("the blocked session to queue") { !harness.center.queue.isEmpty }
+        guard await waitUntil("the blocked session to queue", { !harness.center.queue.isEmpty }) else { return }
 
         #expect(harness.center.queue[0].reason == .waiting(detail: "approve Bash"))
         #expect(harness.center.queue[0].reason.isBlocking)
@@ -364,18 +368,18 @@ struct AgentFleetCenterTests {
 
         harness.write(status: "busy", statusUpdatedAt: Date().addingTimeInterval(-120))
         harness.start()
-        await waitUntil("the busy session to load") { !harness.center.sessions.isEmpty }
+        guard await waitUntil("the busy session to load", { !harness.center.sessions.isEmpty }) else { return }
 
         harness.send(event: "Stop", lastAssistantMessage: "Partial work done.")
         harness.write(status: "idle", statusUpdatedAt: Date())
         harness.monitor.refreshSoon()
-        await waitUntil("the finished turn to queue") { !harness.center.queue.isEmpty }
+        guard await waitUntil("the finished turn to queue", { !harness.center.queue.isEmpty }) else { return }
 
         harness.send(event: "StopFailure", error: "rate_limit")
-        await waitUntil("the failure to take over") {
+        guard await waitUntil("the failure to take over", {
             if case .failed = harness.center.queue.first?.reason { return true }
             return false
-        }
+        }) else { return }
 
         #expect(harness.center.queue[0].reason == .failed(error: "rate_limit", details: nil))
     }
@@ -387,15 +391,15 @@ struct AgentFleetCenterTests {
 
         harness.write(status: "busy", statusUpdatedAt: Date().addingTimeInterval(-120))
         harness.start()
-        await waitUntil("the busy session to load") { !harness.center.sessions.isEmpty }
+        guard await waitUntil("the busy session to load", { !harness.center.sessions.isEmpty }) else { return }
 
         harness.write(status: "idle", statusUpdatedAt: Date())
         harness.monitor.refreshSoon()
-        await waitUntil("the finished turn to queue") { !harness.center.queue.isEmpty }
+        guard await waitUntil("the finished turn to queue", { !harness.center.queue.isEmpty }) else { return }
 
         harness.write(status: "busy", statusUpdatedAt: Date())
         harness.monitor.refreshSoon()
-        await waitUntil("the entry to clear") { harness.center.queue.isEmpty }
+        guard await waitUntil("the entry to clear", { harness.center.queue.isEmpty }) else { return }
 
         #expect(harness.center.queue.isEmpty)
     }
