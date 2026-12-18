@@ -37,7 +37,7 @@ final class LocalAudioOutputMonitor {
 
         listListener = AudioPropertyListener(
             objectID: systemObject,
-            address: Self.address(kAudioHardwarePropertyProcessObjectList),
+            address: AudioProcessObjects.globalAddress(kAudioHardwarePropertyProcessObjectList),
             onChange: { [weak self] in self?.evaluate(notify: true) }
         )
         if listListener == nil {
@@ -60,11 +60,11 @@ final class LocalAudioOutputMonitor {
         let value: Bool?
         if listListener == nil {
             value = nil
-        } else if let objects = Self.processObjects(), !objects.isEmpty {
+        } else if let objects = AudioProcessObjects.list(), !objects.isEmpty {
             reconcileProcessListeners(with: objects)
             value = objects.contains { object in
-                guard let pid = Self.processID(of: object), pid != ownProcessID else { return false }
-                return Self.isRunningOutput(object)
+                guard let pid = AudioProcessObjects.processID(of: object), pid != ownProcessID else { return false }
+                return AudioProcessObjects.isRunningOutput(object)
             }
         } else {
             value = nil
@@ -83,55 +83,9 @@ final class LocalAudioOutputMonitor {
         for object in live where processListeners[object] == nil {
             processListeners[object] = AudioPropertyListener(
                 objectID: object,
-                address: Self.address(kAudioProcessPropertyIsRunningOutput),
+                address: AudioProcessObjects.globalAddress(kAudioProcessPropertyIsRunningOutput),
                 onChange: { [weak self] in self?.evaluate(notify: true) }
             )
         }
-    }
-
-    // MARK: - CoreAudio queries
-
-    nonisolated private static func processObjects() -> [AudioObjectID]? {
-        let system = AudioObjectID(kAudioObjectSystemObject)
-        var address = Self.address(kAudioHardwarePropertyProcessObjectList)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else {
-            return nil
-        }
-        let count = Int(size) / MemoryLayout<AudioObjectID>.size
-        guard count > 0 else { return [] }
-        var objects = [AudioObjectID](repeating: AudioObjectID(kAudioObjectUnknown), count: count)
-        let status = objects.withUnsafeMutableBufferPointer { buffer in
-            AudioObjectGetPropertyData(system, &address, 0, nil, &size, buffer.baseAddress!)
-        }
-        guard status == noErr else { return nil }
-        return Array(objects.prefix(Int(size) / MemoryLayout<AudioObjectID>.size))
-    }
-
-    nonisolated private static func processID(of object: AudioObjectID) -> pid_t? {
-        var address = Self.address(kAudioProcessPropertyPID)
-        var pid = pid_t(0)
-        var size = UInt32(MemoryLayout<pid_t>.size)
-        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &pid) == noErr,
-              pid > 0 else { return nil }
-        return pid
-    }
-
-    nonisolated private static func isRunningOutput(_ object: AudioObjectID) -> Bool {
-        var address = Self.address(kAudioProcessPropertyIsRunningOutput)
-        var running: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &running) == noErr else {
-            return false
-        }
-        return running != 0
-    }
-
-    nonisolated private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
-        AudioObjectPropertyAddress(
-            mSelector: selector,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
     }
 }

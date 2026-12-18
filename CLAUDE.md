@@ -1182,7 +1182,15 @@ names below are the code paths.
   auto-restored when the meeting ends. CallSense also raises Meeting Mode for ad-hoc calls from
   the public CoreMediaIO/CoreAudio "running somewhere" camera and microphone properties, with a
   3-second start debounce, a 5-second end debounce, and the spectrum tap's aggregate/virtual
-  devices excluded. The ad-hoc HUD says **On a call** and omits the event title, Join, and dismiss;
+  devices excluded. **A running microphone is a call only while some process other than the
+  app runs input and is not on `CallMicrophoneSignal.nonCallClients`** (System Settings' Sound
+  pane, whose level meter runs the default input for as long as it is open), read from
+  CoreAudio's per-process objects; when those cannot be read the device's signal stands. A
+  process is never matched to the device, since a voice-processing app records through a
+  private aggregate of its own, so any other process running input (an always-on audio
+  utility, a noise-suppression virtual mic) lets the meter read as a call again. `call started` logs the input clients' bundle identifiers, so
+  a false call names its cause. **A false call also holds the relaunch after a rebuild**
+  (`calendar hold`), as a real one does. The ad-hoc HUD says **On a call** and omits the event title, Join, and dismiss;
   a scheduled meeting wins when both signals apply, and mic auto-restore covers either call type.
   Any surfaced meeting can be dismissed from its agenda row or Meeting HUD; the occurrence is
   excluded everywhere. Dismissals live in memory in
@@ -1866,7 +1874,8 @@ at runtime.
   to a new block each time it crosses the C boundary, so `AudioObjectRemovePropertyListenerBlock`
   never matches on removal and leaks the registration on every remove. `LocalAudioOutputMonitor`
   answers "is any other process producing sound here?" from CoreAudio's per-process objects,
-  event-driven through listeners on the process list and on each process's output state.
+  event-driven through listeners on the process list and on each process's output state. Both it and
+  CallSense read those per-process objects through `AudioProcessObjects`.
 - **`Services/IPC/`** — `UnixSocketListener` binds, listens, and accepts on a Unix-domain stream
   socket (the file mode 0600 inside a folder created 0700, a socket file left by an earlier
   process replaced) and hands each connection's descriptor to its owner blocking, close-on-exec,

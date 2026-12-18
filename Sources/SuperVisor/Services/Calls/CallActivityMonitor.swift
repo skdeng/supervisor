@@ -10,10 +10,16 @@ import Foundation
 /// the current default input, which prevents SuperVisor's private spectrum-tap aggregate from
 /// looking like microphone activity.
 ///
+/// A running microphone counts only once CoreAudio's per-process objects show who runs it
+/// (`CallMicrophoneSignal`): a level meter keeps the device running exactly as a call does.
+/// The processes are not matched to the device, because an app using voice processing records
+/// through a private aggregate device of its own rather than the microphone itself.
+///
 /// The shared instance starts on its first `retain()` and tears every listener down on its last
 /// `release()`. A true signal is published after three continuous seconds and a false signal
-/// after five continuous seconds. One cancellable task represents the pending transition; device
-/// property listeners are the only steady-state wake source.
+/// after five continuous seconds. One cancellable task represents the pending transition; the
+/// steady-state wake sources are listeners on the devices, the process list, and each
+/// process's input state.
 @MainActor
 final class CallActivityMonitor: ObservableObject {
     static let shared = CallActivityMonitor()
@@ -43,6 +49,11 @@ final class CallActivityMonitor: ObservableObject {
     private var audioSystemListeners: [AudioPropertyListener] = []
     private var audioDeviceListeners: [AudioPropertyListener] = []
     private var audioDeviceIDs: [AudioDeviceID] = []
+
+    private var processListListener: AudioPropertyListener?
+    private var processListeners: [AudioObjectID: AudioPropertyListener] = [:]
+    private var inputClients: [AudioInputClient]?
+    private let ownProcessID = ProcessInfo.processInfo.processIdentifier
 
     private var rawCameraInUse = false
     private var rawMicInUse = false
@@ -98,6 +109,16 @@ final class CallActivityMonitor: ObservableObject {
             return listener
         }
 
+        processListListener = AudioPropertyListener(
+            objectID: audioSystemObject,
+            address: AudioProcessObjects.globalAddress(kAudioHardwarePropertyProcessObjectList)
+        ) { [weak self] in
+            self?.refreshMicrophoneUsage()
+        }
+        if processListListener == nil {
+            AppLog.error(.calls, "AudioPropertyListener init returned nil for the process list")
+        }
+
         rebuildCameraDevices()
         rebuildAudioDevices()
     }
@@ -121,6 +142,12 @@ final class CallActivityMonitor: ObservableObject {
         for listener in audioDeviceListeners { listener.invalidate() }
         audioDeviceListeners.removeAll()
         audioDeviceIDs.removeAll()
+
+        processListListener?.invalidate()
+        processListListener = nil
+        for listener in processListeners.values { listener.invalidate() }
+        processListeners.removeAll()
+        inputClients = nil
 
         rawCameraInUse = false
         rawMicInUse = false
@@ -225,8 +252,42 @@ final class CallActivityMonitor: ObservableObject {
     }
 
     private func refreshMicrophoneUsage() {
-        rawMicInUse = audioDeviceIDs.contains(where: audioDeviceIsRunning)
+        inputClients = readInputClients()
+        rawMicInUse = CallMicrophoneSignal.isCall(
+            deviceRunning: audioDeviceIDs.contains(where: audioDeviceIsRunning),
+            inputClients: inputClients
+        )
         reconcileDetectedUsage()
+    }
+
+    /// The processes other than this one running audio input, or `nil` when that cannot be
+    /// known. A process list that reads as empty is unknown too: a running device has a client.
+    /// Keeps one listener per process object, since a process starting input while the device
+    /// already runs for another changes no device property.
+    private func readInputClients() -> [AudioInputClient]? {
+        guard processListListener != nil,
+              let objects = AudioProcessObjects.list(), !objects.isEmpty else { return nil }
+
+        let live = Set(objects)
+        for (object, listener) in processListeners where !live.contains(object) {
+            listener.invalidate()
+            processListeners.removeValue(forKey: object)
+        }
+        for object in live where processListeners[object] == nil {
+            processListeners[object] = AudioPropertyListener(
+                objectID: object,
+                address: AudioProcessObjects.globalAddress(kAudioProcessPropertyIsRunningInput)
+            ) { [weak self] in
+                self?.refreshMicrophoneUsage()
+            }
+        }
+
+        return objects.compactMap { object in
+            // A pid that cannot be read still counts: the pid only excludes this app.
+            guard AudioProcessObjects.processID(of: object) != ownProcessID,
+                  AudioProcessObjects.isRunningInput(object) else { return nil }
+            return AudioInputClient(bundleID: AudioProcessObjects.bundleID(of: object))
+        }
     }
 
     private func audioDevices() -> [AudioDeviceID] {
@@ -328,7 +389,8 @@ final class CallActivityMonitor: ObservableObject {
                 self.callStartedAt = self.rawSignalStartedAt ?? Date()
                 AppLog.notice(
                     .calls,
-                    "call started camera=\(self.rawCameraInUse) mic=\(self.rawMicInUse)"
+                    "call started camera=\(self.rawCameraInUse) mic=\(self.rawMicInUse) "
+                        + "inputs=\(CallMicrophoneSignal.logDescription(of: self.inputClients))"
                 )
                 self.publishUsage(
                     camera: self.rawCameraInUse,
@@ -374,6 +436,44 @@ final class CallActivityMonitor: ObservableObject {
             mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
             mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
         )
+    }
+}
+
+/// A process running audio input, as CoreAudio names it.
+struct AudioInputClient: Equatable {
+    /// `nil` for a process with no bundle (a command-line tool).
+    let bundleID: String?
+}
+
+/// Whether a running microphone means a call, given who is running input.
+enum CallMicrophoneSignal {
+    /// Clients whose input is a measurement the person is looking at, never a call: the input
+    /// level meter in System Settings' Sound pane runs the default input for as long as the
+    /// pane is open.
+    static let nonCallClients: Set<String> = ["com.apple.Sound-Settings.extension"]
+
+    /// `inputClients` is `nil` when the processes cannot be read, and the device's own signal
+    /// is then taken as it stands.
+    static func isCall(deviceRunning: Bool, inputClients: [AudioInputClient]?) -> Bool {
+        guard deviceRunning else { return false }
+        guard let inputClients else { return true }
+        return inputClients.contains { client in
+            guard let bundleID = client.bundleID else { return true }
+            return !nonCallClients.contains(bundleID)
+        }
+    }
+
+    /// The clients' bundle identifiers for the log, sorted and without repeats. A client names
+    /// its own bundle identifier, so one that is not a plain identifier of at most 100
+    /// characters is logged as `malformed`, keeping escapes and long lines out of the log.
+    static func logDescription(of inputClients: [AudioInputClient]?) -> String {
+        guard let inputClients else { return "unknown" }
+        guard !inputClients.isEmpty else { return "none" }
+        return Set(inputClients.map { client in
+            guard let bundleID = client.bundleID else { return "unbundled" }
+            return bundleID.range(of: #"\A[A-Za-z0-9.\-]{1,100}\z"#, options: .regularExpression) != nil
+                ? bundleID : "malformed"
+        }).sorted().joined(separator: ",")
     }
 }
 
